@@ -20,7 +20,7 @@ Designed and developed by Eric Nelson (Sidecar).
 
 **Before ordering parts**, check your available print area. The one-piece bezel needs 500 × 500 mm and the dock bracket needs 320 × 320 mm.
 
-**My top priority is making every printed part fit on a stock U1. I’m working on split versions of the bezel, dock bracket and top plate and will have them ready in the next few days. If you want to start printing now, you can [download the STEP assembly](hardware/cad/U1-X12-NEMA-23-V1.0.step.zip) and split the parts yourself in CAD.**
+**My top priority is making every printed part fit on a stock U1. I’m working on split versions of the bezel, dock bracket and top plate and will have them ready in the next few days. If you want to start printing now, you can use the STEP assembly linked above to split the parts yourself in CAD.**
 
 The X8 top plate is still in development. This release includes the X12 assembly only.
 
