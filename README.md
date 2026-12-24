@@ -58,6 +58,14 @@ Both configurations use a replacement upper bezel that mounts directly to the pr
 
 [More touchscreen views](docs/Gallery.md#react-touchscreen) · [Control box and presence wiring](docs/Gallery.md#control-box-and-presence-wiring)
 
+## Firmware roadmap
+
+The initial v1.0.0 release uses a modular extension of the existing Snapmaker Klipper firmware to support twelve independent toolheads and two additional motorized docks.
+
+A firmware refactor is planned to integrate twelve-tool management directly into the native tool-selection, motion, thermal management and print lifecycle routines. This will consolidate the current compatibility layers, reduce architectural complexity and improve long-term maintainability.
+
+The goal is for the U1-X12 to operate as a native twelve-tool printer, with a standard slicer-to-printer workflow.
+
 ## Building one
 
 This is an advanced DIY project. Expect mechanical assembly, custom wiring, soldering, firmware installation and calibration. The two prototype docks demonstrate different ways to build the same six-conductor presence harness. Dock 2 uses a custom breakout PCB. Dock 3 uses pre-crimped JST-GH pigtails and soldered splices, so you can build it without fabricating a PCB.
