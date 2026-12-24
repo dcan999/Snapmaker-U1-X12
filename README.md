@@ -3,9 +3,26 @@
 **Eight or twelve independent toolheads on one Snapmaker U1.**  
 Designed and developed by Eric Nelson (Sidecar).
 
-> **Project status** — The X12 prototype is running on physical U1 hardware. I’m preparing the first public engineering preview. This repository currently contains the project overview and licensing information. The build files and installers are still in preparation.
+> **Hardware preview · December 24, 2026**  
+> The X12 prototype runs on a physical U1. This preview includes the NEMA 23 assembly, parts lists and wiring diagrams. Firmware, installers and commissioning instructions are still in preparation. The stock U1 firmware alone cannot run the expansion.
+
+## Hardware files
+
+| File | What it covers |
+| --- | --- |
+| [X12 assembly · STEP (ZIP)](hardware/cad/U1-X12-NEMA-23-V1.0.step.zip) | V1.0 assembly for the two-dock NEMA 23 build |
+| [Bill of materials](docs/U1-X8-and-X12-BOM.md) · [Printable PDF](docs/U1-X8-and-X12-BOM.pdf) | X8 and X12 quantities, sourcing and fasteners |
+| [Dock controller](docs/wiring/01-Dock-Controller.png) | Four sensors, toolhead hub, RP2040 and optional DPM |
+| [24 V distribution](docs/wiring/02-24V-Power.png) | Toolhead and stepper power with or without monitoring |
+| [USB and CAN](docs/wiring/03-USB-CAN.png) | USB hub connections and motor communication |
+
+[Editable SVG diagrams and full-resolution PNGs](docs/wiring/)
+
+**Before ordering parts**, check your available print area. The one-piece bezel needs 500 × 500 mm and the dock bracket needs 320 × 320 mm. The X8 top plate is still in development. This release includes the X12 assembly only.
 
 ## How it works
+
+![NEMA 23 assembly shown without the base printer](docs/X12-Assembly.png)
 
 The U1 keeps its original four toolheads and docking system. Each additional dock lowers a bank of four genuine U1 toolheads into reach of the stock gantry, then lifts clear when the gantry needs to reach the row behind it. Each toolhead has its own extruder, hotend and filament path.
 
@@ -28,7 +45,7 @@ Both configurations use a replacement upper bezel that mounts directly to the pr
 
 This is an advanced DIY project. Expect mechanical assembly, custom wiring, soldering, firmware installation and calibration. The two prototype docks demonstrate different ways to build the same six-conductor presence harness. Dock 2 uses a custom breakout PCB. Dock 3 uses pre-crimped JST-GH pigtails and soldered splices, so you can build it without fabricating a PCB.
 
-The first release will focus on the Performance hardware used in the X12 prototype. Planned release files include CAD and printable parts, a bill of materials, wiring diagrams, assembly instructions, firmware modifications and touchscreen source code.
+The current build uses closed-loop NEMA 23 motors. Smaller split parts for printing on a stock U1 and lower-cost motion options are planned.
 
 ## Licensing
 

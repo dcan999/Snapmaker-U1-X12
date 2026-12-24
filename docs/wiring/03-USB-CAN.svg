@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000">
+<rect x="0" y="0" width="1600" height="1000" rx="0" fill="white" stroke="none" stroke-width="2"/>
+<rect x="60" y="40" width="9" height="85" rx="3" fill="#007e79" stroke="none" stroke-width="2"/>
+<text x="90" y="62" text-anchor="start" font-family="Inter, sans-serif" font-weight="750" font-size="18" fill="#007e79">U1-X12    /    CONTROL BOX    •    X8  +  X12</text>
+<text x="87" y="121" text-anchor="start" font-family="Inter, sans-serif" font-weight="750" font-size="47" fill="#14283c">USB and motor CAN wiring</text>
+<text x="1540" y="88" text-anchor="end" font-family="Inter, sans-serif" font-weight="650" font-size="26" fill="#47637a">03   /   03</text>
+<text x="90" y="163" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="22" fill="#47637a">X12 uses five downstream ports. X8 uses three for UCAN, one toolhead hub and one XIAO. Port numbers below are an example.</text>
+<rect x="60" y="928" width="1480" height="2" rx="0" fill="#d1dee7" stroke="none" stroke-width="2"/>
+<text x="60" y="970" text-anchor="start" font-family="Inter, sans-serif" font-weight="700" font-size="17" fill="#47637a">U1-X12     /     WIRING GUIDE      •      REV B</text>
+<text x="1540" y="970" text-anchor="end" font-family="Inter, sans-serif" font-weight="500" font-size="18" fill="#47637a">Dots mark connections. Crossings without dots are separate.</text>
+<rect x="60" y="218" width="633" height="665" rx="12" fill="#eff5f8" stroke="none" stroke-width="2"/>
+<rect x="719" y="218" width="821" height="665" rx="12" fill="#eff5f8" stroke="none" stroke-width="2"/>
+<text x="90" y="268" text-anchor="start" font-family="Inter, sans-serif" font-weight="750" font-size="22" fill="#007e79">USB    /    CONTROL BOX</text>
+<text x="751" y="268" text-anchor="start" font-family="Inter, sans-serif" font-weight="750" font-size="22" fill="#007e79">CAN    /    UIM5756CMB</text>
+<rect x="91" y="311" width="200" height="60" rx="8" fill="#14283c" stroke="none" stroke-width="2"/>
+<text x="191" y="349" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="22" fill="white">U1 host</text>
+<polyline points="191,371 191,419" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="191,371 191,419" fill="none" stroke="#1269c5" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="91" y="419" width="200" height="399" rx="12" fill="#14283c" stroke="none" stroke-width="2"/>
+<text x="191" y="448" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">7-PORT HUB</text>
+<rect x="186" y="472" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="476" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="480" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="494" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">1</text>
+<polyline points="268,487 372,487" fill="none" stroke="white" stroke-width="15" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="268,487 372,487" fill="none" stroke="#1269c5" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="372" y="467" width="285" height="40" rx="6" fill="white" stroke="none" stroke-width="2"/>
+<circle cx="372" cy="487" r="7" fill="#1269c5" stroke="none" stroke-width="2"/>
+<text x="395" y="494" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">UCAN</text>
+<rect x="186" y="521" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="525" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="529" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="543" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">2</text>
+<polyline points="268,536 372,536" fill="none" stroke="white" stroke-width="15" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="268,536 372,536" fill="none" stroke="#1269c5" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="372" y="516" width="285" height="40" rx="6" fill="white" stroke="none" stroke-width="2"/>
+<circle cx="372" cy="536" r="7" fill="#1269c5" stroke="none" stroke-width="2"/>
+<text x="395" y="543" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Hub 1  /  Dock 2</text>
+<rect x="186" y="570" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="574" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="578" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="592" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">3</text>
+<polyline points="268,585 372,585" fill="none" stroke="white" stroke-width="15" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="268,585 372,585" fill="none" stroke="#1269c5" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="372" y="565" width="285" height="40" rx="6" fill="white" stroke="none" stroke-width="2"/>
+<circle cx="372" cy="585" r="7" fill="#1269c5" stroke="none" stroke-width="2"/>
+<text x="395" y="592" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">XIAO  /  Dock 2</text>
+<rect x="186" y="619" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="623" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="627" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="641" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">4</text>
+<polyline points="268,634 372,634" fill="none" stroke="white" stroke-width="15" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="268,634 372,634" fill="none" stroke="#1269c5" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="372" y="614" width="285" height="40" rx="6" fill="#ceebe4" stroke="none" stroke-width="2"/>
+<circle cx="372" cy="634" r="7" fill="#1269c5" stroke="none" stroke-width="2"/>
+<text x="395" y="641" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Hub 2  /  Dock 3</text>
+<rect x="186" y="668" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="672" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="676" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="690" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">5</text>
+<polyline points="268,683 372,683" fill="none" stroke="white" stroke-width="15" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="268,683 372,683" fill="none" stroke="#1269c5" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="372" y="663" width="285" height="40" rx="6" fill="#ceebe4" stroke="none" stroke-width="2"/>
+<circle cx="372" cy="683" r="7" fill="#1269c5" stroke="none" stroke-width="2"/>
+<text x="395" y="690" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">XIAO  /  Dock 3</text>
+<rect x="186" y="717" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="721" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="725" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="739" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">6</text>
+<text x="395" y="739" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="19" fill="#47637a">Spare</text>
+<rect x="186" y="766" width="86" height="30" rx="3" fill="#b0c1d0" stroke="none" stroke-width="2"/>
+<rect x="190" y="770" width="78" height="22" rx="2" fill="#14283c" stroke="none" stroke-width="2"/>
+<rect x="194" y="774" width="70" height="7" rx="1" fill="#529ade" stroke="none" stroke-width="2"/>
+<text x="135" y="788" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="18" fill="white">7</text>
+<text x="395" y="788" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="19" fill="#47637a">Spare</text>
+<text x="92" y="854" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="19" fill="#47637a">For X8, use ports 1–3 on a 3- or 4-port hub.</text>
+<rect x="1130" y="303" width="352" height="79" rx="12" fill="#14283c" stroke="none" stroke-width="2"/>
+<text x="1306" y="352" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="24" fill="white">UCAN</text>
+<text x="1210" y="363" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="21" fill="white">H</text>
+<polyline points="1210,382 1210,681" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1210,382 1210,681" fill="none" stroke="#536780" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1210,383 1210,681" fill="none" stroke="white" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1210" cy="382" r="8" fill="#536780" stroke="none" stroke-width="2"/>
+<text x="1400" y="363" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="21" fill="white">L</text>
+<polyline points="1400,382 1400,723" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1400,382 1400,723" fill="none" stroke="#007b48" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1400" cy="382" r="8" fill="#007b48" stroke="none" stroke-width="2"/>
+<text x="758" y="331" text-anchor="start" font-family="Inter, sans-serif" font-weight="750" font-size="19" fill="#14283c">WHITE    /    CAN-H</text>
+<text x="758" y="368" text-anchor="start" font-family="Inter, sans-serif" font-weight="750" font-size="19" fill="#007b48">GREEN   /    CAN-L</text>
+<rect x="755" y="421" width="310" height="66" rx="8" fill="white" stroke="none" stroke-width="2"/>
+<text x="772" y="461" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Dock 2   /   Left</text>
+<text x="1040" y="439" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#536780">H</text>
+<polyline points="1065,435 1210,435" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,435 1210,435" fill="none" stroke="#536780" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,435 1210,435" fill="none" stroke="white" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="435" r="7" fill="#536780" stroke="none" stroke-width="2"/>
+<circle cx="1210" cy="435" r="9" fill="#536780" stroke="none" stroke-width="2"/>
+<text x="1040" y="481" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#007b48">L</text>
+<polyline points="1065,477 1400,477" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,477 1400,477" fill="none" stroke="#007b48" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="477" r="7" fill="#007b48" stroke="none" stroke-width="2"/>
+<circle cx="1400" cy="477" r="9" fill="#007b48" stroke="none" stroke-width="2"/>
+<rect x="755" y="503" width="310" height="66" rx="8" fill="white" stroke="none" stroke-width="2"/>
+<text x="772" y="543" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Dock 2   /   Right</text>
+<text x="1040" y="521" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#536780">H</text>
+<polyline points="1065,517 1210,517" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,517 1210,517" fill="none" stroke="#536780" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,517 1210,517" fill="none" stroke="white" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="517" r="7" fill="#536780" stroke="none" stroke-width="2"/>
+<circle cx="1210" cy="517" r="9" fill="#536780" stroke="none" stroke-width="2"/>
+<text x="1040" y="563" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#007b48">L</text>
+<polyline points="1065,559 1400,559" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,559 1400,559" fill="none" stroke="#007b48" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="559" r="7" fill="#007b48" stroke="none" stroke-width="2"/>
+<circle cx="1400" cy="559" r="9" fill="#007b48" stroke="none" stroke-width="2"/>
+<rect x="755" y="585" width="310" height="66" rx="8" fill="#ceebe4" stroke="none" stroke-width="2"/>
+<text x="772" y="625" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Dock 3   /   Left</text>
+<text x="1040" y="603" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#536780">H</text>
+<polyline points="1065,599 1210,599" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,599 1210,599" fill="none" stroke="#536780" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,599 1210,599" fill="none" stroke="white" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="599" r="7" fill="#536780" stroke="none" stroke-width="2"/>
+<circle cx="1210" cy="599" r="9" fill="#536780" stroke="none" stroke-width="2"/>
+<text x="1040" y="645" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#007b48">L</text>
+<polyline points="1065,641 1400,641" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,641 1400,641" fill="none" stroke="#007b48" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="641" r="7" fill="#007b48" stroke="none" stroke-width="2"/>
+<circle cx="1400" cy="641" r="9" fill="#007b48" stroke="none" stroke-width="2"/>
+<rect x="755" y="667" width="310" height="66" rx="8" fill="#ceebe4" stroke="none" stroke-width="2"/>
+<text x="772" y="707" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Dock 3   /   Right</text>
+<text x="1040" y="685" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#536780">H</text>
+<polyline points="1065,681 1210,681" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,681 1210,681" fill="none" stroke="#536780" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,681 1210,681" fill="none" stroke="white" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="681" r="7" fill="#536780" stroke="none" stroke-width="2"/>
+<circle cx="1210" cy="681" r="9" fill="#536780" stroke="none" stroke-width="2"/>
+<text x="1040" y="727" text-anchor="middle" font-family="Inter, sans-serif" font-weight="650" font-size="15" fill="#007b48">L</text>
+<polyline points="1065,723 1400,723" fill="none" stroke="white" stroke-width="17" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="1065,723 1400,723" fill="none" stroke="#007b48" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1065" cy="723" r="7" fill="#007b48" stroke="none" stroke-width="2"/>
+<circle cx="1400" cy="723" r="9" fill="#007b48" stroke="none" stroke-width="2"/>
+<text x="754" y="773" text-anchor="start" font-family="Inter, sans-serif" font-weight="650" font-size="20" fill="#14283c">Join all H leads in one splice and all L leads in another.</text>
+<text x="754" y="810" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="19" fill="#47637a">Isolate unused signal cores individually. Use the separate</text>
+<text x="754" y="841" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="19" fill="#47637a">motor power cables shown on sheet 02.</text>
+<text x="60" y="913" text-anchor="start" font-family="Inter, sans-serif" font-weight="500" font-size="18" fill="#47637a">CAN connections show electrical groups. Cable lengths and termination are not shown. Green shading marks X12 additions.</text></svg>
