@@ -18,7 +18,11 @@ Designed and developed by Eric Nelson (Sidecar).
 
 [Editable SVG diagrams and full-resolution PNGs](docs/wiring/)
 
-**Before ordering parts**, check your available print area. The one-piece bezel needs 500 × 500 mm and the dock bracket needs 320 × 320 mm. The X8 top plate is still in development. This release includes the X12 assembly only.
+**Before ordering parts**, check your available print area. The one-piece bezel needs 500 × 500 mm and the dock bracket needs 320 × 320 mm.
+
+**My top priority is making every printed part fit on a stock U1. I’m working on split versions of the bezel, dock bracket and top plate and will have them ready in the next few days. If you want to start printing now, you can [download the STEP assembly](hardware/cad/U1-X12-NEMA-23-V1.0.step.zip) and split the parts yourself in CAD.**
+
+The X8 top plate is still in development. This release includes the X12 assembly only.
 
 ## How it works
 
@@ -45,7 +49,7 @@ Both configurations use a replacement upper bezel that mounts directly to the pr
 
 This is an advanced DIY project. Expect mechanical assembly, custom wiring, soldering, firmware installation and calibration. The two prototype docks demonstrate different ways to build the same six-conductor presence harness. Dock 2 uses a custom breakout PCB. Dock 3 uses pre-crimped JST-GH pigtails and soldered splices, so you can build it without fabricating a PCB.
 
-The current build uses closed-loop NEMA 23 motors. Smaller split parts for printing on a stock U1 and lower-cost motion options are planned.
+The current build uses closed-loop NEMA 23 motors. Lower-cost motion options are planned.
 
 ## Licensing
 
