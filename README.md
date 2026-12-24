@@ -3,8 +3,10 @@
 **Eight or twelve independent toolheads on one Snapmaker U1.**  
 Designed and developed by Eric Nelson (Sidecar).
 
-> **Hardware preview · December 24, 2026**  
-> The X12 prototype runs on a physical U1. This preview includes the NEMA 23 assembly, parts lists and wiring diagrams. Firmware, installers and commissioning instructions are still in preparation. The stock U1 firmware alone cannot run the expansion.
+> **v1.0.0 Released · December 24, 2026**  
+> This release includes the NEMA 23 mechanical assembly, bills of materials, wiring diagrams, OrcaSlicer printer profile and firmware source code. The complete system has successfully printed on the X12 prototype. Clean installation on a stock U1 remains unverified. Automated installers and detailed commissioning instructions are still in development.
+
+[Browse the firmware source](firmware/) · [Download v1.0.0 (ZIP)](https://github.com/dcan999/Snapmaker-U1-X12/archive/refs/tags/v1.0.0.zip)
 
 <p align="center">
   <a href="docs/images/front.webp"><img src="docs/images/front.webp" width="36%" alt="U1-X12 with filament spools on both sides"></a>
