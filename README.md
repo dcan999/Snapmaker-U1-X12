@@ -31,6 +31,12 @@ Designed and developed by Eric Nelson (Sidecar).
 
 The X8 top plate is still in development. This release includes the X12 assembly only.
 
+## OrcaSlicer printer profile
+
+[Download the U1-X12 v1.0.0 printer profile](https://raw.githubusercontent.com/dcan999/Snapmaker-U1-X12/main/slicer/U1-X12-v1.0.0.orca_printer)
+
+The bundle includes the Snapmaker U1-X12 printer preset for twelve 0.4 mm nozzles and a Generic PLA preset. It inherits the stock Snapmaker U1 0.4 mm preset. **Printing with this profile requires the X12 firmware.**
+
 ## How it works
 
 ![NEMA 23 assembly shown without the base printer](docs/X12-Assembly.png)
