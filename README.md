@@ -8,6 +8,8 @@ Designed and developed by Eric Nelson (Sidecar).
 
 [Browse the firmware source](firmware/) · [Download v1.0.0 (ZIP)](https://github.com/dcan999/Snapmaker-U1-X12/archive/refs/tags/v1.0.0.zip)
 
+[Offline Preparation and Manual Installation Guide (Preliminary)](docs/manual-installation.md)
+
 <p align="center">
   <a href="docs/images/front.webp"><img src="docs/images/front.webp" width="36%" alt="U1-X12 with filament spools on both sides"></a>
   <a href="docs/images/routing.webp"><img src="docs/images/routing.webp" width="36%" alt="Raised docks, cable chains and PTFE loops"></a>

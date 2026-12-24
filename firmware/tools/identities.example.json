@@ -1,0 +1,8 @@
+{
+  "drive_5": "REPLACE_WITH_NODE_5_SERIAL",
+  "drive_6": "REPLACE_WITH_NODE_6_SERIAL",
+  "drive_7": "REPLACE_WITH_NODE_7_SERIAL",
+  "drive_8": "REPLACE_WITH_NODE_8_SERIAL",
+  "ahub": "REPLACE_WITH_AHUB_HEX_ID",
+  "ahub2": "REPLACE_WITH_AHUB2_HEX_ID"
+}
