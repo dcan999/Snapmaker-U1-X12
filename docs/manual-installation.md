@@ -85,7 +85,9 @@ Verify each physical tool against its actual USB connection. The table describes
 
 ## 6. Review the touchscreen and startup services
 
-**The package omits ARM64 Chromium, Cage, seatd, wlroots, libseat, libdrm and supporting runtime dependencies.** Verify compatible builds, service access and display permissions on the target printer.
+Native ARM64 runtime preparation tools and pinned dependencies are included. Existing-kit extraction passed offline checks. Fresh upstream rebuild and clean installation remain unverified.
+
+[Native ARM64 runtime preparation instructions](../firmware/runtime/README.md) · No runtime binaries are included.
 
 Compare `kiosk/` with `/userdata/u1x8-kiosk-v0.1.0/` and `react/` with the managed app under `/userdata/u1x8-apps/`. The kiosk adds route overrides to the base UI. Review `boot-review/` against `/oem/u1x8-boot/`, `/etc/init.d/S99u1x8ui` and the S90lmd hook. Resolve manifest differences and locally qualify cold startup, stock UI recovery and switching in both directions.
 
