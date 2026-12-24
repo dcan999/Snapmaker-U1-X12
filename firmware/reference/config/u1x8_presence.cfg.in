@@ -1,0 +1,11 @@
+# U1X8 raw presence-sensor bring-up. No motion or heater commands.
+# Sensor VCC -> XIAO 3V3; GND -> GND; each CHx/OUT -> assigned ADC below.
+# Physical CH/USB port numbering is independent of the tool names below.
+[u1x8_presence]
+t4_pin: ahub:gpio26
+t5_pin: ahub:gpio27
+t6_pin: ahub:gpio28
+t7_pin: ahub:gpio29
+nominal_vref: 3.3
+report_interval: 0.1
+stale_timeout: 0.5

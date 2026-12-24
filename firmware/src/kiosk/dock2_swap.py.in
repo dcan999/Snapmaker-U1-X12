@@ -1,0 +1,2024 @@
+"""Supervised stock and auxiliary tool swaps on the managed touchscreen."""
+
+import copy
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+from contextlib import nullcontext
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+from can_dock_motion import (DockError, FEEDBACK_TIMEOUT, KernelPositionReader, NODES,
+                             NoRedirect, PHONE_HOME_S, POLL_S, PRINTER_QUERY, PositionFeedbackFault, brake_group,
+                             bus_session, check_dock_endpoint, check_printer_idle, motion_feedback,
+                             park_all, prepare, profile, recover_powered_reference, require_idle,
+                             stall_events, stopped_reference_verified, valid_id, validate,
+                             verify_paused_lift, targets_for)
+
+
+PATH = '/api/u1x12/dock2-swap'
+MANUAL_PATH = '/api/u1x12/manual-tools'
+MANUAL_SCRIPT = '/u1x12-manual-toolheads.js'
+MANUAL_VERSION = '0.1.0'
+OBJECT = 'u1x12_dock2_test'
+GCODE = 'UX_DOCK_TWO_LIVE_TEST'
+NATIVE_REVISION = 9
+DOCK2_Y_DEFAULTS = {'clear_y': 198.0, 'seat_y': 258.0}
+PERCENTS = (10, 25, 50, 75, 100)
+STOCK = (1, 2, 3, 4)
+DOCK2_TOOLS = (5, 6, 7, 8)
+DOCK3_TOOLS = (9, 10, 11, 12)
+TOOLS = (*STOCK, *DOCK2_TOOLS, *DOCK3_TOOLS)
+FIRST_TOOL = {2: DOCK2_TOOLS[0], 3: DOCK3_TOOLS[0]}
+DOCK_FIELDS = {'clear_y', 'seat_y', 'first_x'}
+STOCK_X = {5: 35.0, 6: 102.7, 7: 170.2, 8: 237.7}
+STOCK_SPACING = {tool: round(x - STOCK_X[5], 3) for tool, x in STOCK_X.items()}
+T5_DRAFT_X = 33.2
+LIFT_SPEEDS = (10, 30, 50, 100, 200, 300, 400, 500, 600, 700, 800)
+LIFT_ACCELS = (5, 100, 250, 500, 1000, 1500, 2000, 2500, 3200)
+CROSS_MOVES = {
+    2: {'LOWER': {2: 'DOWN'}, 'TRANSFER': {2: 'UP', 3: 'DOWN'}, 'RAISE': {3: 'UP'}},
+    3: {'LOWER': {2: 'DOWN', 3: 'DOWN'}, 'TRANSFER': {3: 'UP'}, 'RAISE': {2: 'UP'}},
+}
+
+
+def request(endpoint, payload=None, timeout=3.):
+    fast_status = payload is None and endpoint in (
+        '/printer/objects/query?' + OBJECT, PRINTER_QUERY + '&' + OBJECT,
+    )
+    if fast_status:
+        endpoint = '/printer/u1x12_dock2_test/live_status'
+
+    data = None if payload is None else json.dumps(payload).encode()
+    req = Request('http://127.0.0.1:7125' + endpoint, data=data,
+                  headers={'Content-Type': 'application/json'} if data is not None else {})
+    try:
+        with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=timeout) as reply:
+            result = json.load(reply)['result']
+            if fast_status and (not isinstance(result, dict) or result.get('error')):
+                detail = result.get('error') if isinstance(result, dict) else 'Invalid reply'
+                raise DockError(f'Live toolchange status failed. {detail}')
+            return result
+    except HTTPError as exc:
+        try:
+            message = json.load(exc)['error']['message']
+        except (KeyError, ValueError, TypeError):
+            message = str(exc)
+        raise DockError(message) from None
+
+
+def valid_anchor(value):
+    # The leftmost station is near the same nominal X on both rails.
+    return type(value) in (float, int) and math.isfinite(value) and abs(value - T5_DRAFT_X) <= 15
+
+
+def tool_dock(tool):
+    if tool in DOCK2_TOOLS:
+        return 2
+    if tool in DOCK3_TOOLS:
+        return 3
+    return None
+
+
+def number(value):
+    return type(value) in (int, float) and -1e6 <= value <= 1e6
+
+
+def coordinates(geometry):
+    return {
+        FIRST_TOOL[bank] + tool - 5: round(dock['first_x'] + spacing, 3)
+        for bank, dock in geometry.items() if dock['first_x'] is not None
+        for tool, spacing in STOCK_SPACING.items()
+    }
+
+
+def read_calibration(path):
+    try:
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(value, dict):
+        raise DockError(f'Review calibration in {path.name}')
+    return value
+
+
+def save_json(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', prefix='.toolchange-', dir=path.parent,
+                                     delete=False) as stream:
+        try:
+            json.dump(value, stream, indent=2)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(stream.name, path)
+        finally:
+            if os.path.exists(stream.name):
+                os.unlink(stream.name)
+
+
+def powered_endpoint(dock, bank, drives, targets):
+    bench = dock.bench
+    previous_timeout = bench.CAN_TIMEOUT_S
+    positions = {}
+    try:
+        bench.CAN_TIMEOUT_S = FEEDBACK_TIMEOUT
+        for drive in drives:
+            flags, speed, position = drive.sample()
+            if not flags & bench.STOPPED or speed != 0 or drive.parameter(0x10, 5) != 0:
+                raise DockError(f'Dock {bank} {drive.side} left its stationary powered hold.')
+            drive.flags = flags
+            positions[drive.node] = position
+    finally:
+        bench.CAN_TIMEOUT_S = previous_timeout
+    skew_mm = check_dock_endpoint(bank, drives, positions, targets)
+    dock.update_positions(bank, {d.side: positions[d.node] for d in drives})
+    return positions, skew_mm
+
+
+class PoweredDown:
+    """Own the verified pair from its departure at UP through its return to park."""
+
+    def __init__(self, dock, bank, bus):
+        self.dock = dock
+        self.bank = bank
+        self.bus = bus
+        self.drives = ()
+        self.targets = {}
+
+    def start(self, drives, targets):
+        currents = {}
+        for drive in drives:
+            current = drive.parameter(0x10, 1)
+            idle = drive.parameter(0x10, 2)
+            if current <= 0 or not 0 < idle <= 100:
+                raise DockError(f'Dock {self.bank} {drive.side} needs a nonzero configured holding current.')
+            currents[drive.side] = idle
+        self.drives = tuple(drives)
+        self.targets = dict(targets)
+        return currents
+
+    def verify(self):
+        if len(self.drives) != 2:
+            raise DockError(f'Dock {self.bank} powered hold has no verified drive pair.')
+        return powered_endpoint(self.dock, self.bank, self.drives, self.targets)
+
+    def clear(self):
+        self.drives = ()
+        self.targets.clear()
+
+    def recover(self):
+        if not self.drives:
+            return None
+        try:
+            final, problems = park_all(self.dock.bench, self.bus, self.drives, {}, True, require_all=True)
+        except (OSError, RuntimeError):
+            with self.dock.lock:
+                self.dock.forget_reference(self.bank)
+            raise
+        recover_powered_reference(self.dock, self.bank, self.drives, final, problems, self.targets, {})
+        if len(final) != 2 or problems:
+            detail = ' '.join(problems) or 'Both parked positions could not be verified.'
+            raise DockError(f'Dock {self.bank} parking unverified. {detail}')
+        positions = {d.side: final[d.node] for d in self.drives}
+        self.clear()
+        return positions
+
+
+class LiftLeg:
+    def __init__(self, dock, hold, endpoint, settings, result):
+        self.dock, self.hold, self.endpoint = dock, hold, endpoint
+        self.bank = hold.bank
+        self.command = {'action': f'go_{endpoint.lower()}', 'speed': settings['lift_speed'],
+                        'accel': settings['lift_accel']}
+        self.result = result
+        self.feedback = result.setdefault('pair_feedback', {})
+        self.powered = endpoint == 'UP'
+        self.origins = {}
+        self.after_enable = {}
+        self.completed = False
+        self.drives = tuple(dock.paired.Drive(dock.setup, dock.bench, hold.bus, node)
+                            for node in NODES[self.bank])
+        if bool(hold.drives) != self.powered:
+            raise DockError(f'Dock {self.bank} powered hold disagrees with the lift direction.')
+        with dock.lock:
+            refs = copy.deepcopy(dock.refs[self.bank])
+        if set(refs) != {'left', 'right'}:
+            raise DockError(f'Run Dock {self.bank} Home/Level first.')
+        initial = 'down' if self.powered else 'up'
+        self.start_targets = {}
+        for drive, side in zip(self.drives, ('left', 'right')):
+            drive.side = side
+            profile(drive, side == 'left', False, False, powered=self.powered)
+            ref = refs[side]
+            if (not dock.reference_store.matches(drive)
+                    or drive.ppm != ref['ppm'] or drive.down_sign != ref['sign']):
+                self.invalidate_reference()
+                raise DockError(f'Dock {self.bank} {side} encoder reference changed.')
+            if dock.settings_need_restore(drive):
+                raise DockError(f'Dock {self.bank} {side} has unverified seek settings.')
+            self.start_targets[drive.node] = ref[initial]
+        positions = {drive.node: drive.before for drive in self.drives}
+        self.result['start_skew_mm'] = check_dock_endpoint(self.bank, self.drives, positions, self.start_targets)
+        self.targets = targets_for(self.drives, self.command, refs)
+
+    def invalidate_reference(self):
+        with self.dock.lock:
+            self.dock.forget_reference(self.bank)
+            for drive, side in zip(self.drives, ('left', 'right')):
+                self.dock.readings[self.bank].pop(side, None)
+                self.dock.last_position.pop(drive.node, None)
+
+    def enable(self):
+        if not self.powered:
+            self.result['idle_current_pct'] = self.hold.start(self.drives, self.targets)
+        self.dock.reference_store.discard(self.bank)
+        for drive in self.drives:
+            self.dock.check()
+            self.after_enable[drive.node] = prepare(drive, self.command, powered=self.powered)
+            if not self.powered:
+                self.dock.reference_store.mark_power_session(drive, self.result)
+
+    def stage(self):
+        for drive in self.drives:
+            self.dock.check()
+            self.origins[drive.node] = drive.call(drive.bench.position_near, drive.before, drive.tolerance)
+        self.result['before_move_skew_mm'] = check_dock_endpoint(
+            self.bank, self.drives, self.origins, self.start_targets)
+        self.result['start_handoff'] = {
+            drive.side: {'before': drive.before, 'after_enable': self.after_enable[drive.node],
+                         'before_move': self.origins[drive.node]} for drive in self.drives}
+        for drive in self.drives:
+            self.dock.check()
+            self.dock.paired.stage_move(drive, self.origins[drive.node], self.targets[drive.node])
+
+    def watch(self, started, alarms, reader):
+        def publish(positions):
+            self.dock.update_positions(self.bank, positions)
+
+        return motion_feedback(self.dock.bench, self.drives, self.targets, self.origins,
+                               started, self.command, self.dock.check, alarms, publish, self.feedback, reader)
+
+    def verify_powered(self):
+        return powered_endpoint(self.dock, self.bank, self.drives, self.targets)
+
+    def record(self, final, parked):
+        self.result.update(parked=parked, held=not parked,
+                           final={d.side: final[d.node] for d in self.drives if d.node in final},
+                           travel_mm={
+                               d.side: round((final[d.node] - self.origins[d.node]) * d.down_sign / d.ppm, 3)
+                               for d in self.drives if d.node in final and d.node in self.origins})
+        with self.dock.lock:
+            for drive in self.drives:
+                if drive.node in final:
+                    self.dock.last_position[drive.node] = final[drive.node]
+                    self.dock.readings[self.bank][drive.side].update(position=final[drive.node], flags=drive.flags)
+        if parked:
+            self.dock.reference_store.verify_parked_markers(self.drives, final, self.result)
+            self.dock.reference_store.checkpoint(self.dock, self.bank, self.result)
+
+
+class CrossDockLifts:
+    """Own both lift pairs and their stationary powered holds on one CAN session."""
+
+    def __init__(self, dock, session):
+        self.dock = dock
+        self.iface, self.bus = session
+        self.holds = {bank: PoweredDown(dock, bank, self.bus) for bank in NODES}
+        self.active = {}
+        self.fault_park = {}
+
+    def verify(self):
+        for leg in self.active.values():
+            leg.verify_powered()
+
+    def move(self, destinations, settings, check_ready, reports):
+        timing = {'drive_enter_s': time.monotonic()}
+        self.dock.check()
+        check_ready()
+        self.verify()
+        legs = {}
+        for bank, endpoint in destinations.items():
+            result = {'id': uuid4().hex, 'dock': bank, 'action': f'go_{endpoint.lower()}',
+                      'side': 'both', 'overlapped': len(destinations) == 2,
+                      'speed': settings['lift_speed'], 'accel': settings['lift_accel']}
+            result['handoff_timing'] = timing
+            reports.append(result)
+            legs[bank] = LiftLeg(self.dock, self.holds[bank], endpoint, settings, result)
+        timing['profile_ready_s'] = time.monotonic()
+        done = threading.Event()
+        watcher = threading.Thread(target=self.dock.watch_printer, args=(done, self.dock.abort, check_ready), daemon=True)
+        watcher.start()
+        try:
+            self.active.update(legs)
+            for leg in legs.values():
+                leg.enable()
+            releasing = [drive for leg in legs.values() if not leg.powered for drive in leg.drives]
+            timing['brake_start_s'] = time.monotonic()
+            if releasing:
+                brake_group(releasing, engaged=False)
+            timing['brake_ready_s'] = time.monotonic()
+            for leg in legs.values():
+                leg.stage()
+            check_ready()
+            self.dock.check()
+            self.wait(legs, timing)
+            for bank, leg in legs.items():
+                final, skew = leg.verify_powered()
+                if leg.endpoint == 'UP':
+                    final, problems = park_all(self.dock.bench, self.bus, leg.drives, {}, False, require_all=True)
+                    if problems or len(final) != len(leg.drives):
+                        raise DockError(f'Dock {bank} parking unverified. ' + ' '.join(problems))
+                    skew = check_dock_endpoint(bank, leg.drives, final, leg.targets)
+                    if any(d.flags & self.dock.bench.STATUS_FAULTS for d in leg.drives):
+                        raise DockError(f'Dock {bank} reported a fault during UP parking.')
+                    leg.record(final, parked=True)
+                    leg.hold.clear()
+                    del self.active[bank]
+                else:
+                    leg.record(final, parked=False)
+                leg.result['endpoint_skew_mm'] = skew
+            self.verify()
+            self.dock.check()
+        except Exception as exc:
+            done.set()
+            for leg in legs.values():
+                leg.result['error'] = str(exc)
+            try:
+                self.recover()
+            except Exception as park_error:
+                raise DockError(f'{exc} Cross-dock recovery failed. {park_error}') from exc
+            raise
+        finally:
+            done.set()
+            watcher.join()
+
+    def wait(self, legs, timing):
+        bench = self.dock.bench
+        previous_timeout = bench.CAN_TIMEOUT_S
+        moving = [drive for leg in legs.values() for drive in leg.drives]
+        active = {drive.node: drive for leg in self.active.values() for drive in leg.drives}
+        reader = KernelPositionReader(self.bus)
+        try:
+            bench.CAN_TIMEOUT_S = FEEDBACK_TIMEOUT
+            with stall_events(bench, self.iface, active.values()) as read_stalls:
+                def alarms():
+                    stalled = read_stalls()
+                    for node in stalled:
+                        active[node].motion_fault = True
+                    return stalled
+
+                self.dock.check()
+                started = self.dock.paired.begin_pair(bench, self.bus, moving)
+                timing.update(bg_s=started, bg_ack_s=time.monotonic())
+                trackers = {bank: leg.watch(started, alarms, reader) for bank, leg in legs.items()}
+                while trackers:
+                    for bank, tracker in tuple(trackers.items()):
+                        try:
+                            next(tracker)
+                        except StopIteration as complete:
+                            leg = legs[bank]
+                            leg.result.update(complete.value)
+                            if leg.result['outcome'] != 'in position':
+                                raise DockError(f'Dock {bank} did not reach its cross-dock endpoint.')
+                            leg.completed = True
+                            del trackers[bank]
+                    for bank, leg in self.active.items():
+                        if bank not in trackers:
+                            leg.verify_powered()
+                    if trackers:
+                        time.sleep(POLL_S)
+        finally:
+            bench.CAN_TIMEOUT_S = previous_timeout
+
+    def recover(self):
+        if not self.active:
+            return self.fault_park
+        active, self.active = self.active, {}
+        drives = [drive for leg in active.values() for drive in leg.drives]
+        try:
+            final, problems = park_all(self.dock.bench, self.bus, drives, {}, True)
+        except (OSError, RuntimeError):
+            for leg in active.values():
+                leg.invalidate_reference()
+            raise
+        for bank, leg in active.items():
+            pair = {d.node: final[d.node] for d in leg.drives if d.node in final}
+            complete = len(pair) == len(leg.drives)
+            origins = leg.targets if leg.completed else {
+                d.node: leg.origins.get(d.node, leg.start_targets[d.node]) for d in leg.drives}
+            if self.dock.refs[bank] and stopped_reference_verified(
+                    self.dock, leg.drives, pair, (), origins, leg.targets, leg.feedback):
+                leg.record(pair, parked=True)
+                leg.result['reference_retained'] = True
+            else:
+                leg.invalidate_reference()
+            if complete:
+                self.fault_park[bank] = {d.side: pair[d.node] for d in leg.drives}
+            leg.hold.clear()
+        if problems or len(final) != len(drives):
+            raise DockError('Cross-dock parking unverified. ' + ' '.join(problems))
+        return self.fault_park
+
+
+OFFSET_VERSION = '0.1.1'
+OFFSET_ACTIONS = {'CAL_PRESENT', 'CAL_STOCK', 'CAL_AUX_TEMP', 'CAL_PLATE', 'CAL_SAMPLE', 'CAL_FINISH'}
+OFFSET_PILOT = (1, 5, 9)
+OFFSET_REPEAT_LIMIT = .05
+OFFSET_AUX_TEMPS = (180, 190, 200, 210, 220, 230, 240)
+OFFSET_AUX_MAP = {4: 7, 5: 6, 6: 10, 7: 11, 8: 5, 9: 4, 10: 8, 11: 9}
+
+# X12 commissioning v1. Load the same validated permutation in both processes.
+def _x12_setup_slots(default):
+    import json
+    try:
+        with open('/userdata/u1x12-setup-v1/usb.json') as stream:
+            slots = json.load(stream)['inventory']['slots']
+    except FileNotFoundError:
+        return default
+    if (set(slots) != {str(i) for i in range(4,12)}
+            or any(type(v) is not int for v in slots.values())
+            or sorted(slots.values()) != list(range(4,12))):
+        raise ValueError('Invalid X12 AUX USB map')
+    return {int(k):v for k,v in slots.items()}
+OFFSET_AUX_MAP = _x12_setup_slots(OFFSET_AUX_MAP)
+
+OFFSET_NATIVE = '/printer/u1x12_dock2_test/calibration_'
+ATTENDED_DISPLAY_FIELDS = (
+    'id', 'phase', 'stage', 'confirmation', 'confirmation_kind', 'needs_release',
+    'source', 'target', 'third', 'percent', 'overlap', 'sweeps', 'heating', 'result',
+    'offset_calibration', 'filament_service', 'manual_exchange', 'tool', 'print_frame',
+)
+
+
+class OffsetJob:
+    def calibration_confirm(self, kind, text, *, down_hold=None):
+        self.accept.clear()
+        self.progress(text)
+        deadline = time.monotonic() + 120.
+        with self.dock.lock:
+            self.confirmation = uuid4().hex
+            self.job.update(confirmation=self.confirmation, confirmation_kind=kind)
+        try:
+            while not self.accept.wait(.20):
+                self.dock.check()
+                if down_hold is not None:
+                    down_hold.verify()
+                if time.monotonic() >= deadline:
+                    raise DockError('Touchscreen confirmation timed out.')
+            self.dock.check()
+            if down_hold is not None:
+                down_hold.verify()
+        finally:
+            with self.dock.lock:
+                self.confirmation = None
+                self.job.update(confirmation=None, confirmation_kind=None)
+
+    def offset_result_path(self, mode):
+        name = 'u1x12-offset-pilot.json' if mode == 'pilot' else 'u1x12-offset-calibration.json'
+        return self.report.with_name(name)
+
+    def calibration_start(self, value, client):
+        if (set(value) != {'action', 'mode', 'clear', 'id', 'temp', 'lift_speed', 'lift_accel'}
+                or value['mode'] not in ('pilot', 'all') or value['clear'] is not True
+                or not valid_id(value['id'])
+                or type(value['temp']) is not int or value['temp'] not in OFFSET_AUX_TEMPS
+                or type(value['lift_speed']) is not int or value['lift_speed'] not in LIFT_SPEEDS
+                or type(value['lift_accel']) is not int or value['lift_accel'] not in LIFT_ACCELS):
+            raise DockError('Select the calibration mode, AUX temperature, and lift presets.', 400)
+        pilot = value['mode'] == 'pilot'
+        tools = OFFSET_PILOT if pilot else TOOLS
+        settings = dict(value, client=client, tools=tools, percent=100)
+        self.start_attended(settings, self.run_calibration, {'offset_calibration': value['mode']},
+                            'Checking stock tools and both lifts', require_pilot=not pilot)
+
+    def start_attended(self, settings, runner, job_fields, stage, *, require_pilot=False):
+        request_id, client, tools = settings['id'], settings['client'], settings['tools']
+        with self.dock.lock:
+            if self.last_request and self.last_request['id'] == request_id:
+                if self.last_request != settings:
+                    raise DockError('Request ID was already used.')
+                return
+            if self.job and self.job['needs_release']:
+                raise DockError('Inspect the carriage and docks, then release the stopped operation.')
+            geometry = self.dock_settings()
+            calibrated = coordinates(geometry)
+            for bank, taught in geometry.items():
+                if (not self.taught(bank) or any(taught[key] is None for key in DOCK_FIELDS)
+                        or taught['clear_y'] >= taught['seat_y']):
+                    raise DockError(f'Check Dock {bank} Home/Level and its taught pickup geometry.')
+            if require_pilot:
+                prior = read_calibration(self.offset_result_path('pilot')) or {}
+                current_geometry = {str(bank): dock for bank, dock in geometry.items()}
+                if (prior.get('version') != OFFSET_VERSION or prior.get('mode') != 'pilot'
+                        or prior.get('outcome') != 'passed'
+                        or prior.get('dock_geometry') != current_geometry):
+                    raise DockError('Pass the hot T1/T5/T9 pilot with the current dock geometry.')
+            if not self.dock.motion_lock.acquire(blocking=False):
+                raise DockError('Finish the current printer or dock action.')
+            self.dock.abort.clear()
+            self.dock.abort_message = ''
+            self.dock.lease = time.monotonic() + PHONE_HOME_S
+            self.dock.pending = {'id': request_id, 'client': client, 'dock': None, 'side': 'both',
+                                 'action': 'dock2_swap', 'stage': stage}
+            self.job = {'phase': 'running', 'stage': stage,
+                        'steps': [], 'lifts': [], 'confirmation': None, 'confirmation_kind': None,
+                        'needs_release': False, 'sweeps': 0, 'source': tools[0], 'target': tools[-1],
+                        'third': None, 'percent': 100, 'overlap': False, 'samples': [], 'heating': {},
+                        'id': request_id, **job_fields}
+            try:
+                threading.Thread(target=runner, args=(settings, calibrated, geometry),
+                                 daemon=True).start()
+            except RuntimeError:
+                self.dock.pending = None
+                self.job = None
+                self.dock.motion_lock.release()
+                raise
+            self.last_request = settings
+
+    def calibration_printer(self, tools):
+        live = self.native()
+        self.check_start(live, allow_unhomed=True)
+        if (live.get('offset_calibration') != OFFSET_VERSION
+                or live.get('cold_wipe_brush_speed_mm_s') != 5000. / 60.
+                or live.get('cold_wipe_brush_accel_mm_s2') != 5000.):
+            raise DockError('The hot calibration helper with the qualified AUX brush profile is unavailable.')
+        optional = request('/printer/objects/query?u1dd_optional=version,present_tools,tool_usb_slots'
+                           )['status']['u1dd_optional']
+        if (optional['version'] != 'optional-v1-u1x12-split-hubs1'
+                or {int(k): v for k, v in optional['tool_usb_slots'].items()} != OFFSET_AUX_MAP
+                or not {tool - 1 for tool in tools if tool > 4} <= set(optional['present_tools'])):
+            raise DockError('Check the split AUX USB head map and requested toolhead connections.')
+
+    def verify_calibration_docks(self, settings):
+        self.wait_for_idle()
+        self.verify_raised({2, 3}, settings)
+
+    def start_calibration_heartbeat(self, token, done):
+        self.dock.check()
+        # Moonraker reserves the "token" query parameter for authentication.
+        # Confirm delivery of the session ID before the ARM command can move.
+        try:
+            status = request(OFFSET_NATIVE + 'lease', {'session': token}, timeout=1.)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            raise DockError(f'Touchscreen heartbeat check failed before homing. {exc}') from exc
+        if status != {'active': False, 'session': token}:
+            raise DockError('Klipper did not acknowledge the touchscreen heartbeat before homing.')
+        heartbeat = threading.Thread(target=self.calibration_heartbeat, args=(token, done), daemon=True)
+        heartbeat.start()
+        return heartbeat
+
+    def calibration_heartbeat(self, token, done):
+        while not done.wait(.22):
+            try:
+                self.dock.check()
+                status = request(OFFSET_NATIVE + 'lease', {'session': token}, timeout=.65)
+                if status.get('active'):
+                    with self.dock.lock:
+                        self.job['heating'] = status.get('heating', {})
+                    if status.get('error'):
+                        raise DockError(status['error'])
+            except OSError:
+                # A missed request is tolerated by the firmware lease. The
+                # native watchdog still removes heat if contact stays lost.
+                continue
+            except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+                if not done.is_set():
+                    with self.dock.lock:
+                        self.dock.abort_message = str(exc)
+                        self.dock.abort.set()
+                return
+
+    def abort_calibration(self, token):
+        try:
+            request(OFFSET_NATIVE + 'abort', {'session': token}, timeout=2.)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            # The Klipper-side watchdog independently removes all heat.
+            pass
+
+    def clean_for_calibration(self, tool, token, settings, calibrated, attached):
+        bank = tool_dock(tool)
+        if not attached:
+            self.change('PICK', tool, token, settings, calibrated)
+        self.verify_calibration_docks(settings)
+        if bank is None:
+            for operation, description in (('HEAT', 'heating from the stock material preset'),
+                                           ('AUTO_CLEAN', 'running the stock automatic clean'),
+                                           ('MANUAL_CLEAN', 'moving to the stock manual clean position')):
+                self.progress(f'T{tool} {description}.')
+                self.command('CAL_STOCK', moving=True, TOKEN=token, TOOL=tool, OPERATION=operation)
+        else:
+            self.calibration_confirm('latch', f'Check that physical T{tool} is fully latched. Both racks are UP.')
+            self.progress(f'T{tool} heating to {settings["temp"]} °C.')
+            self.command('CAL_AUX_TEMP', TOKEN=token, TOOL=tool, MODE='HOT')
+            self.visit(bank, (('WIPE', tool),), token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            self.command('CAL_PRESENT', moving=True, TOKEN=token, TOOL=tool)
+        self.calibration_confirm('clean', f'T{tool} is HOT at X135/Y5. Clean the nozzle tip and '
+                                 'remove the cleaning tool and your hands from the travel area.')
+        self.progress(f'T{tool} cooling to 130 °C before parking.')
+        if bank is None:
+            self.command('CAL_STOCK', moving=True, TOKEN=token, TOOL=tool, OPERATION='WAIT_COOL')
+        else:
+            self.command('CAL_AUX_TEMP', moving=True, TOKEN=token, TOOL=tool, MODE='COOL')
+        self.change('PLACE', tool, token, settings, calibrated)
+
+    def calibrate_tool(self, tool, token, settings, calibrated, *, check_plate=False):
+        self.change('PICK', tool, token, settings, calibrated)
+        self.verify_calibration_docks(settings)
+        if tool > 4:
+            self.calibration_confirm('latch', f'Check that physical T{tool} is fully latched for probing.')
+            self.progress(f'T{tool} settling to the 130 °C probing temperature.')
+            self.command('CAL_AUX_TEMP', TOKEN=token, TOOL=tool, MODE='PROBE')
+        if check_plate:
+            self.progress('T1 is checking that the build plate was removed.')
+            self.command('CAL_PLATE', moving=True, TOKEN=token, TOOL=tool)
+            if self.native().get('offset_plate_check') is not True:
+                raise DockError('The stock plate removal check did not pass.')
+            self.verify_calibration_docks(settings)
+        self.progress(f'T{tool} measuring XYZ with its own inductance coil.')
+        self.command('CAL_SAMPLE', moving=True, TOKEN=token, TOOL=tool)
+        result = self.native()['offset_sample']
+        if (not isinstance(result, dict) or result.get('tool') != tool
+                or result.get('sample') != len(self.job['samples']) + 1
+                or result.get('offset_readback') is not True):
+            raise DockError(f'T{tool} returned an invalid or stale calibration sample.')
+        values = result.get('raw_center_mm')
+        if not isinstance(values, list) or len(values) != 3 or not all(map(number, values)):
+            raise DockError(f'T{tool} returned a non-finite calibration sample.')
+        with self.dock.lock:
+            first = next((entry for entry in self.job['samples'] if entry['tool'] == tool), None)
+            if first is not None:
+                result['repick_delta_mm'] = [after - before for after, before in
+                                             zip(values, first['raw_center_mm'])]
+            self.job['samples'].append(result)
+        self.progress(f'T{tool} center X{values[0]:.4f} Y{values[1]:.4f} Z{values[2]:.4f}.')
+        self.change('PLACE', tool, token, settings, calibrated)
+        if first is not None and any(abs(delta) > OFFSET_REPEAT_LIMIT + 1e-9
+                                     for delta in result['repick_delta_mm']):
+            raise DockError(f'T{tool} re-pick differed by more than {OFFSET_REPEAT_LIMIT:.2f} mm on an axis.')
+
+    def run_calibration(self, settings, calibrated, geometry):
+        token = uuid4().hex
+        armed = False
+        done = threading.Event()
+        heartbeat = None
+        mode, tools = settings['mode'], settings['tools']
+        try:
+            require_idle()
+            self.calibration_printer(tools)
+            self.verify_calibration_docks(settings)
+            self.calibration_confirm('start', 'Both racks are UP. Confirm the plate is installed, '
+                                     'the selected nozzles are unloaded, and the homing path is clear.')
+            require_idle()
+            self.calibration_printer(tools)
+            self.verify_calibration_docks(settings)
+            heartbeat = self.start_calibration_heartbeat(token, done)
+            armed = True
+            points = {f'D{bank}_{key}': geometry[bank][field] for bank in FIRST_TOOL
+                      for key, field in (('CLEAR', 'clear_y'), ('SEAT', 'seat_y'))}
+            self.progress('Running stock preheat and full homing.')
+            self.command('ARM', moving=True, TOKEN=token, CLEAR=1, DOCKS=3, WIPE=1,
+                         CALIBRATE=mode.upper(), TEMP=settings['temp'], **points)
+            stock = self.native()['stock']
+            if stock is not None and stock != 1:
+                self.stock('PARK', stock, token, settings)
+                stock = None
+            for tool in tools:
+                self.clean_for_calibration(tool, token, settings, calibrated, attached=tool == stock)
+            self.verify_calibration_docks(settings)
+            self.calibration_confirm('plate', 'Every selected tool is parked. Remove the build plate '
+                                     'to expose the calibration insert, then clear your hands.')
+            for tool in tools:
+                self.calibrate_tool(tool, token, settings, calibrated, check_plate=tool == 1)
+            if mode == 'pilot':
+                self.progress('Re-picking T1, T5 and T9 to check repeatability.')
+                for tool in tools:
+                    self.calibrate_tool(tool, token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            self.stage(1, token, settings)
+            self.progress('Saving the results and exiting stock calibration.')
+            self.command('CAL_FINISH', moving=True, TOKEN=token)
+            committed = self.native().get('offset_saved')
+            if mode == 'all' and (not isinstance(committed, dict) or len(committed.get('tools', {})) != 12):
+                raise DockError('The twelve-head calibration store did not confirm its commit.')
+            self.command('END', TOKEN=token)
+            if self.native().get('armed') is not False:
+                raise DockError('The calibration motion interlock did not release.')
+            armed = False
+            record = {
+                'version': OFFSET_VERSION, 'mode': mode, 'outcome': 'passed', 'id': settings['id'],
+                'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                'repick_limit_mm_per_axis': OFFSET_REPEAT_LIMIT, 'plate_check': 'passed',
+                'dock_geometry': geometry, 'prep': 'OEM preheat, hot wipe, manual clean, cool and park',
+                'aux_clean_temp_c': settings['temp'], 'probe_nozzle_temp_c': 130, 'probe_bed_temp_c': 55,
+                'samples': self.job['samples'], 'calibration': committed,
+            }
+            save_json(self.offset_result_path(mode), record)
+            self.progress(f'{mode.capitalize()} passed. Carriage empty. Both racks UP. Heaters off.')
+            with self.dock.lock:
+                self.job.update(phase='complete', result=str(self.offset_result_path(mode)))
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            if armed:
+                self.abort_calibration(token)
+            with self.dock.lock:
+                self.job.update(phase='failed', stage=str(exc), needs_release=armed)
+        finally:
+            done.set()
+            if heartbeat is not None:
+                heartbeat.join(timeout=2.)
+            with self.dock.lock:
+                self.confirmation = None
+                self.job.update(confirmation=None, confirmation_kind=None, heating={})
+                result = copy.deepcopy(self.job)
+            try:
+                save_json(self.report.with_name('u1x12-offset-last.json'), result)
+            except OSError:
+                pass
+            finally:
+                with self.dock.lock:
+                    self.dock.pending = None
+                    self.dock.motion_lock.release()
+
+
+AUX_SERVICE_VERSION = '0.1.4'
+AUX_SERVICE_MATERIALS = (
+    'PLA', 'PLA-CF', 'PLA-WOOD', 'PETG', 'PETG-CF', 'PETG-GF', 'ABS', 'ABS-GF',
+    'ASA', 'ASA-CF', 'TPU', 'PVA', 'PC', 'PC-CF', 'PC-GF', 'PA', 'PA-CF',
+    'PA-GF', 'PA6', 'PA6-CF', 'PA6-GF', 'PAHT-CF', 'OTHER',
+)
+AUX_SERVICE_ACTIONS = {
+    'FILAMENT_PRESENT', 'FILAMENT_HEAT', 'FILAMENT_FEED', 'FILAMENT_STAGE_WIPE', 'FILAMENT_FINISH',
+}
+
+
+class FilamentJobs(OffsetJob):
+    def filament_start(self, value, client):
+        required = {'action', 'mode', 'tool', 'temperature', 'material', 'lift_speed', 'lift_accel', 'id'}
+        if 'batch_tools' in value:
+            ids = value['batch_tools']
+            if (value.get('mode') != 'load' or type(ids) is not list or not 2 <= len(ids) <= 12
+                    or not all(type(i) is int and 1 <= i <= 12 for i in ids)
+                    or ids != sorted(set(ids)) or value.get('tool') not in ids):
+                raise DockError('Invalid multi-tool load selection.', 400)
+            required.add('batch_tools')
+        if (set(value) != required or value['mode'] not in ('load', 'unload', 'reprime')
+                or type(value['tool']) is not int or not 5 <= value['tool'] <= 12
+                or value['material'] not in AUX_SERVICE_MATERIALS
+                or (value['temperature'] is not None
+                    and (type(value['temperature']) is not int or not 170 <= value['temperature'] <= 300))
+                or not valid_id(value['id'])
+                or type(value['lift_speed']) is not int or value['lift_speed'] not in LIFT_SPEEDS
+                or type(value['lift_accel']) is not int or value['lift_accel'] not in LIFT_ACCELS):
+            raise DockError('Choose an AUX head, material, and valid service settings.', 400)
+        if value['mode'] == 'reprime' and (value['temperature'] is not None or value['material'] in ('OTHER','TPU')):
+            raise DockError('Choose a rigid factory material for re-prime.',400)
+        if value['material'] == 'OTHER' and value['temperature'] is None:
+            raise DockError('Enter a filament service temperature for Other rigid.', 400)
+        settings = dict(value, client=client, tools=(value['tool'],), percent=100)
+        fields = {'filament_service': value['mode'], 'tool': value['tool'], 'material': value['material'],
+                  'stage_choice': None, 'batch_tools': value.get('batch_tools', [])}
+        self.start_attended(settings, self.run_filament, fields, f'Checking T{value["tool"]} and both racks')
+
+    def filament_choice(self, value, client):
+        if (set(value) != {'action', 'confirmation', 'choice'}
+                or value['choice'] not in ('extruded', 'retry')):
+            raise DockError('Choose Extruded or Retry feed.', 400)
+        with self.dock.lock:
+            pending = self.dock.pending
+            if (not pending or pending['action'] != 'dock2_swap' or pending['client'] != client
+                    or not self.job.get('filament_service') or self.job['confirmation_kind'] != 'filament_flow'
+                    or self.confirmation is None or value['confirmation'] != self.confirmation
+                    or self.job.get('stage_choice') is not None):
+                raise DockError('The feed confirmation changed. Check the current step.')
+            self.job['stage_choice'] = value['choice']
+            self.accept.set()
+
+    def check_filament_setup(self, tool):
+        status = self.native()
+        if status.get('armed') is not False or status.get('filament_service') != AUX_SERVICE_VERSION:
+            raise DockError('Release the toolchange interlock and check the AUX filament helper.')
+        live = request('/printer/objects/query?toolhead=extruder'
+                       '&u1dd_optional=version,present_tools,tool_usb_slots')['status']
+        selected = live['toolhead']['extruder']
+        if (not status.get('ready') and status.get('home_xy_needed') is not True
+                and selected not in tuple(f'extruder{i}' for i in range(4, 12))):
+            raise DockError(status.get('reason') or 'The printer is unavailable for manual filament service.')
+        optional = live['u1dd_optional']
+        if (optional['version'] != 'optional-v1-u1x12-split-hubs1'
+                or {int(k): v for k, v in optional['tool_usb_slots'].items()} != OFFSET_AUX_MAP
+                or tool - 1 not in optional['present_tools']):
+            raise DockError(f'Check the corrected AUX USB mapping and T{tool} connection.')
+
+    def load_aux_filament(self, token, tool, batch=False):
+        while True:
+            self.progress(f'T{tool} running the factory initial feed.')
+            self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='FEED')
+            if batch:
+                break
+            with self.dock.lock:
+                self.job['stage_choice'] = None
+            self.calibration_confirm('filament_flow', f'Check that filament came out of T{tool}. '
+                                     'If it flowed, seat the tube and clear your hands before continuing. '
+                                     'Clear the area before a retry.')
+            with self.dock.lock:
+                choice = self.job['stage_choice']
+            if choice == 'extruded':
+                break
+            if choice != 'retry':
+                raise DockError('The initial feed confirmation was incomplete.')
+        self.progress(f'T{tool} running the factory flush and final retract over the bed.')
+        self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='FLUSH')
+
+    def filament_idle_gate(self):
+        deadline = time.monotonic() + 3.
+        waited = False
+        while True:
+            self.dock.check()
+            status = request(PRINTER_QUERY + '&u1x12_dock2_test=armed', timeout=.65)['status']
+            self.dock.check()
+            problems = []
+            for obj, field, allowed in (
+                    ('webhooks','state',('ready',)),
+                    ('print_stats','state',('standby','complete','cancelled','error')),
+                    ('pause_resume','is_paused',(False,)),
+                    ('virtual_sdcard','is_active',(False,)),
+                    ('u1x12_dock_motion','busy',(False,)),
+                    ('u1x12_dock_motion','armed',(False,)),
+                    ('u1x8_adock_preview','armed',(False,)),
+                    ('u1x8_adock_preview','simulated_tool',(None,)),
+                    ('u1x12_dock2_test','armed',(False,))):
+                value = status.get(obj, {}).get(field, '<missing>')
+                if not any(type(value) is type(a) and value == a for a in allowed):
+                    problems.append(f'{obj}.{field}={value!r}')
+            state = status.get('idle_timeout', {}).get('state', '<missing>')
+            if state not in ('Ready','Idle'):
+                if problems or state != 'Printing' or time.monotonic() >= deadline:
+                    problems.append(f'idle_timeout.state={state!r}')
+                else:
+                    if not waited:
+                        self.progress('Waiting for idle_timeout.state=Printing to clear')
+                        waited = True
+                    time.sleep(.10)
+                    continue
+            if problems:
+                raise DockError('Filament entry blocked by ' + ', '.join(problems))
+            check_printer_idle(status)
+            if waited:
+                self.progress('Filament idle check passed after waiting')
+            return
+
+    def run_filament(self, settings, calibrated, geometry):
+        token = uuid4().hex
+        done = threading.Event()
+        heartbeat = None
+        armed = False
+        mode, tool = settings['mode'], settings['tool']
+        bank = tool_dock(tool)
+        try:
+            self.filament_idle_gate()
+            self.check_filament_setup(tool)
+            self.verify_calibration_docks(settings)
+            self.calibration_confirm('filament_start',
+                                     f'Confirm T{tool} is seated in its dock, the build plate is installed, '
+                                     'and the carriage and bed paths are clear.')
+            self.filament_idle_gate()
+            self.check_filament_setup(tool)
+            self.verify_calibration_docks(settings)
+            heartbeat = self.start_calibration_heartbeat(token, done)
+            armed = True
+            points = {f'D{rack}_{key}': geometry[rack][field] for rack in FIRST_TOOL
+                      for key, field in (('CLEAR', 'clear_y'), ('SEAT', 'seat_y'))}
+            self.progress('Preparing XYZ and the verified bed clearance.')
+            temp = settings['temperature'] if settings['temperature'] is not None else 'AUTO'
+            self.command('ARM', moving=True, TOKEN=token, CLEAR=1, DOCKS=3, WIPE=1,
+                         SERVICE=mode.upper(), TOOL=tool, MATERIAL=settings['material'], TEMP=temp, **points)
+            status = self.native()
+            target = status.get('filament_target')
+            if not number(target) or not 170 <= target <= 300.:
+                raise DockError('The selected head did not report a valid factory service temperature.')
+            with self.dock.lock:
+                self.job['target'] = target
+            if status['stock'] is not None:
+                self.stock('PARK', status['stock'], token, settings)
+            self.change('PICK', tool, token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            self.command('FILAMENT_PRESENT', moving=True, TOKEN=token, TOOL=tool)
+            if mode == 'reprime':
+                text = (f'T{tool} · Verify latch, {settings["material"]} already loaded, tube seated and hands clear. '
+                        f'{target:g} °C. Watch the short purge and automatic park.')
+                self.calibration_confirm('filament_latch', text)
+            elif mode == 'load':
+                text = (f'T{tool} at X135/Y5. Verify the latch, feed the filament through the tube to the gears, '
+                        f'and clear your hands. The nozzle will heat to {target:g} °C.')
+                if settings.get('batch_tools'):
+                    text = (f'T{tool} · Verify latch, feed to gears, seat tube and clear hands. '
+                            f'{target:g} °C. Feed, flush and park follow automatically. Watch flow.')
+                self.calibration_confirm('filament_insert', text)
+            else:
+                text = (f'T{tool} at X135/Y5. Verify it is latched and clear your hands. '
+                        f'The {settings["material"]} tip-forming sequence will run at {target:g} °C.')
+                self.calibration_confirm('filament_latch', text)
+            self.verify_calibration_docks(settings)
+            self.progress(f'Heating T{tool} to {target:g} °C.')
+            self.command('FILAMENT_HEAT', TOKEN=token, TOOL=tool)
+            if mode == 'reprime':
+                self.progress(f'T{tool} re-priming 25 mm and retracting 10 mm.')
+                self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='REPRIME')
+            elif mode == 'load':
+                self.load_aux_filament(token, tool, batch=bool(settings.get('batch_tools')))
+            else:
+                self.progress(f'T{tool} running the factory unload and tip-forming sequence over the bed.')
+                self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='UNLOAD')
+                self.calibration_confirm('filament_remove',
+                                         f'Remove T{tool} filament from the feed side and clear your hands.')
+            self.verify_calibration_docks(settings)
+            self.progress(f'T{tool} moving to the hot wipe. Keep the travel area clear.')
+            self.command('FILAMENT_STAGE_WIPE', moving=True, TOKEN=token, TOOL=tool,
+                         X=f'{calibrated[tool]:.4f}')
+            self.visit(bank, (('WIPE', tool), ('PLACE', tool)), token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            self.command('FILAMENT_FINISH', TOKEN=token)
+            self.command('END', TOKEN=token)
+            if self.native().get('armed') is not False:
+                raise DockError('The filament motion interlock did not release.')
+            armed = False
+            outcome = 'Re-primed' if mode == 'reprime' else 'Loaded' if mode == 'load' else 'Unloaded'
+            self.progress(f'T{tool} {outcome.lower()} and parked. Both racks UP. Heater off.')
+            with self.dock.lock:
+                self.job['phase'] = 'complete'
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            if armed:
+                self.abort_calibration(token)
+            with self.dock.lock:
+                self.job.update(phase='failed', stage=str(exc), needs_release=armed)
+        finally:
+            done.set()
+            if heartbeat is not None:
+                heartbeat.join(timeout=2.)
+            with self.dock.lock:
+                self.confirmation = None
+                self.job.update(confirmation=None, confirmation_kind=None, heating={})
+                result = copy.deepcopy(self.job)
+            try:
+                save_json(self.report.with_name('u1x12-filament-service-last.json'), result)
+            except OSError:
+                pass
+            finally:
+                with self.dock.lock:
+                    self.dock.pending = None
+                    self.dock.motion_lock.release()
+
+
+class ManualJobs(FilamentJobs):
+    def record_latch(self, step):
+        # The extra is diagnostic. Missing samples never count as a transfer confirmation.
+        try:
+            objects = request('/printer/objects/query?u1x12_aux_latch&u1x8_presence&u1x8_presence%20Dock3',
+                              timeout=.65)['status']
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            objects = {'error': str(exc)}
+        with self.dock.lock:
+            self.job.setdefault('latch_samples', []).append({'step': step, **objects})
+
+    def read_manual(self, client):
+        with self.dock.lock:
+            pending = self.dock.pending
+            job = self.job or {}
+            if pending and job.get('manual_exchange') and pending['client'] == client:
+                self.dock.lease = time.monotonic() + PHONE_HOME_S
+            display = {key: job[key] for key in ATTENDED_DISPLAY_FIELDS if key in job}
+            snapshot = {'busy': self.dock.motion_lock.locked(),
+                        'job': display if job.get('manual_exchange') else None}
+        try:
+            status = self.native(timeout=.65)
+            snapshot.update(state=status.get('manual_state'), mounted=status.get('manual_tool'),
+                            stock=status.get('stock'), armed=status.get('armed'),
+                            ready=status.get('ready'), needs_home=status.get('home_xy_needed'),
+                            error=status.get('reason'),
+                            available=(self.dock.enabled and status.get('manual_exchange') == MANUAL_VERSION))
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError) as exc:
+            snapshot.update(available=False, error=str(exc))
+        check_idle_snapshot(snapshot)
+        return snapshot
+
+    def manual_start(self, value, client):
+        tool = value.get('tool')
+        operation = value.get('operation')
+        if (set(value) != {'action', 'operation', 'tool', 'id'} or type(tool) is not int or tool not in TOOLS
+                or operation not in ('attach', 'detach') or not valid_id(value['id'])):
+            raise DockError('Select a tool and a valid Toolheads action.', 400)
+        settings = dict(value, client=client, tools=(tool,), percent=100, lift_speed=400, lift_accel=1000)
+        self.start_attended(settings, self.run_manual, {'manual_exchange': operation, 'tool': tool},
+                            'Checking the carriage and both racks')
+
+    def manual_source(self, tool, operation):
+        status = self.native()
+        if status.get('manual_exchange') != MANUAL_VERSION:
+            raise DockError('The manual AUX exchange helper is unavailable.')
+        state = status.get('manual_state')
+        if state == 'holding' and status.get('ready') and status.get('manual_tool') in TOOLS[4:]:
+            source = status['manual_tool']
+        elif state == 'idle':
+            empty_aux_guard()
+            self.check_start(status, allow_unhomed=True)
+            source = status['stock']
+        else:
+            raise DockError(status.get('reason') or 'Inspect and recover the current manual AUX exchange.')
+        if operation == 'detach' and (not tool_dock(tool) or source != tool):
+            raise DockError('Select the mounted AUX head to detach it.')
+        if operation == 'attach' and (source == tool or not (tool_dock(tool) or tool_dock(source))):
+            raise DockError('Choose a different tool for the AUX exchange.')
+        optional = request('/printer/objects/query?u1dd_optional=version,present_tools,tool_usb_slots'
+                           )['status']['u1dd_optional']
+        if (optional['version'] != 'optional-v1-u1x12-split-hubs1'
+                or {int(k): v for k, v in optional['tool_usb_slots'].items()} != OFFSET_AUX_MAP
+                or not {head - 1 for head in (tool, source) if tool_dock(head)} <= set(optional['present_tools'])):
+            raise DockError('Check the AUX connections and split-hub map before moving.')
+        return status, source
+
+    def run_manual(self, settings, calibrated, geometry):
+        token = uuid4().hex
+        armed = False
+        tool, operation = settings['tool'], settings['operation']
+        try:
+            require_idle()
+            status, source = self.manual_source(tool, operation)
+            self.verify_calibration_docks(settings)
+            summary = (f'Park T{source}' if operation == 'detach' else f'Pick T{tool}' if not source
+                       else f'Swap T{source} → T{tool}')
+            self.calibration_confirm('manual_start', f'{summary}. Confirm both racks are UP, '
+                                     'the carriage matches this selection, and the entire travel area is clear.')
+            require_idle()
+            current, checked = self.manual_source(tool, operation)
+            if checked != source or current['manual_state'] != status['manual_state']:
+                raise DockError('The carriage attachment changed during confirmation.')
+            if current.get('print_frame') is not None:
+                with self.dock.lock:
+                    self.job['print_frame'] = current['print_frame']
+            self.verify_calibration_docks(settings)
+            self.record_latch('before')
+            if current['manual_state'] == 'holding':
+                live = request('/printer/u1x12_dock2_test/live_status', timeout=.65)
+                token = live.get('manual_token')
+                if not valid_id(token):
+                    raise DockError('The mounted AUX session changed.')
+                armed = True
+                self.command('MANUAL_RESUME', TOKEN=token, TOOL=source)
+            else:
+                if current['home_xy_needed'] or not current['bed_reference']:
+                    self.progress('Homing X/Y and verifying clearance below the docks')
+                    self.command('HOME_XY', moving=True, CLEAR=1)
+                    self.progress('Waiting for the homing movement to finish')
+                    self.wait_for_idle()
+                    current, checked = self.manual_source(tool, operation)
+                    if not current['ready'] or not current['bed_reference']:
+                        raise DockError('Could not verify X/Y homing and bed clearance.')
+                    if checked != source:
+                        raise DockError('The stock attachment changed during homing.')
+                points = {f'D{bank}_{key}': geometry[bank][field] for bank in FIRST_TOOL
+                          for key, field in (('CLEAR', 'clear_y'), ('SEAT', 'seat_y'))}
+                armed = True
+                self.command('ARM', moving=True, TOKEN=token, CLEAR=1, DOCKS=3, MANUAL=1, **points)
+                if self.native()['stock'] != source:
+                    raise DockError('The stock attachment changed before the exchange.')
+            if source is not None:
+                self.change('PLACE', source, token, settings, calibrated)
+            if operation == 'attach':
+                self.change('PICK', tool, token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            if operation == 'attach' and tool_dock(tool):
+                self.command('MANUAL_HOLD', TOKEN=token, TOOL=tool)
+                held = self.native()
+                if held.get('manual_state') != 'holding' or held.get('manual_tool') != tool:
+                    raise DockError('Klipper did not retain the mounted AUX tool.')
+                with self.dock.lock:
+                    self.job['print_frame'] = held.get('print_frame')
+                self.progress(f'T{tool} attached. Both racks UP. Use Toolheads to swap or detach.')
+            else:
+                self.command('END', TOKEN=token)
+                if self.native().get('armed') is not False:
+                    raise DockError('The parked AUX interlock did not release.')
+                self.progress(f'T{tool} {"parked" if operation == "detach" else "attached"}. Both racks UP.')
+            armed = False
+            with self.dock.lock:
+                self.job['phase'] = 'complete'
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            if armed:
+                try:
+                    request('/printer/gcode/script', {'script': f'{GCODE} ACTION=MANUAL_ABORT TOKEN={token}'},
+                            timeout=2.)
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError):
+                    pass
+            with self.dock.lock:
+                self.job.update(phase='failed', stage=str(exc), needs_release=armed)
+        finally:
+            with self.dock.lock:
+                self.confirmation = None
+                self.job.update(confirmation=None, confirmation_kind=None)
+                snapshot = copy.deepcopy(self.job)
+            try:
+                save_json(self.report.with_name('u1x12-manual-tool-last.json'), snapshot)
+            except OSError:
+                pass
+            finally:
+                with self.dock.lock:
+                    self.dock.pending = None
+                    self.dock.motion_lock.release()
+
+    def manual_recover(self, value):
+        if set(value) != {'action', 'clear'} or value.get('clear') is not True:
+            raise DockError('Confirm both racks are UP and every AUX head is parked.', 400)
+        if not self.dock.motion_lock.acquire(blocking=False):
+            raise DockError('Wait for the stopped exchange to settle.')
+        try:
+            require_idle()
+            current = self.native()
+            if current.get('manual_exchange') != MANUAL_VERSION or current.get('manual_state') == 'holding':
+                raise DockError('Detach the known mounted head through Toolheads.')
+            empty_aux_guard()
+            if current.get('manual_state') != 'idle':
+                if request('/printer/gcode/script', {'script': GCODE + ' ACTION=MANUAL_RECOVER CLEAR=1'},
+                           timeout=5.) != 'ok' or self.native().get('manual_state') != 'idle':
+                    raise DockError('Klipper did not release the recovered interlock.')
+            with self.dock.lock:
+                if self.job and self.job.get('manual_exchange'):
+                    self.job['needs_release'] = False
+        finally:
+            self.dock.motion_lock.release()
+
+
+class Dock2Swap(ManualJobs):
+    def __init__(self, dock):
+        self.dock = dock
+        self.calibration = dock.report_path.with_name('dock-toolchange-geometry.json')
+        self.report = dock.report_path.with_name('dock2-toolchange-last.json')
+        self.job = None
+        self.accept = threading.Event()
+        self.confirmation = None
+        self.xy_active = False
+        self.last_request = None
+
+
+    def dock_settings(self):
+        saved = read_calibration(self.calibration)
+        if saved is None:
+            dock2 = read_calibration(self.calibration.with_name('dock2-toolchange-x.json')) or {}
+            dock3 = read_calibration(self.calibration.with_name('dock3-toolchange-geometry.json')) or {}
+            dock3_x = dock3.get('x', {})
+            # Import only the leftmost stations. Earlier station trims are never used.
+            saved = {
+                '2': {**DOCK2_Y_DEFAULTS, 'first_x': dock2.get('5')},
+                '3': {'clear_y': dock3.get('clear_y'), 'seat_y': dock3.get('seat_y'),
+                      'first_x': dock3_x.get('9') if isinstance(dock3_x, dict) else None},
+            }
+        if set(saved) != {'2', '3'}:
+            raise DockError('Review the two dock calibration records')
+        geometry = {}
+        for bank in FIRST_TOOL:
+            dock = saved[str(bank)]
+            if (not isinstance(dock, dict) or set(dock) != DOCK_FIELDS
+                    or any(dock[field] is not None and not number(dock[field])
+                           for field in ('clear_y', 'seat_y'))):
+                raise DockError(f'Dock {bank} geometry needs review')
+            geometry[bank] = dict(dock)
+            if not valid_anchor(dock['first_x']):
+                geometry[bank]['first_x'] = None
+        return geometry
+
+    def taught(self, bank):
+        return all(self.dock.refs[bank].get(side, {}).get('down') is not None for side in ('left', 'right'))
+
+    def native(self, timeout=3.):
+        result = request('/printer/objects/query?' + OBJECT, timeout=timeout)['status'].get(OBJECT)
+        if not isinstance(result, dict) or result.get('revision') != NATIVE_REVISION:
+            raise DockError('The Klipper toolchange helper is unavailable')
+        return result
+
+    def check_clear(self, status, expected_lift, bank):
+        if not isinstance(status, dict) or status.get('revision') != NATIVE_REVISION:
+            raise DockError('The Klipper toolchange helper is unavailable')
+        if (status.get('armed') is not True or status.get('lift') != expected_lift
+                or status.get('active_dock') != bank):
+            raise DockError(f'Lift interlock did not confirm {expected_lift} for the requested dock.')
+        pos = status.get('xy')
+        clear_y = status.get('clear_y')
+        if (not status.get('ready') or not isinstance(pos, list) or len(pos) != 2
+                or not number(pos[1]) or not number(clear_y)):
+            reason = status.get('reason') or 'Machine XY is unavailable.'
+            raise DockError(f'Cannot verify carriage clearance. {reason}')
+        if pos[1] > clear_y + 1e-6:
+            raise DockError(f'Carriage Y{pos[1]:.2f} is behind clearance Y{clear_y:g}.')
+        return status
+
+    def require_clear(self, expected_lift, bank=None):
+        return self.check_clear(self.native(timeout=.65), expected_lift, bank)
+
+    def require_lift_ready(self, bank):
+        # Check the live interlock and printer state in the same snapshot.
+        # The native helper proves that XY has stopped at the shared clearance.
+        status = request(PRINTER_QUERY + '&' + OBJECT, timeout=.65)['status']
+        if not isinstance(status, dict):
+            raise DockError(f'Cannot verify printer readiness for the Dock {bank} lift')
+        native = self.check_clear(status.get(OBJECT), 'MOVING', bank)
+        check_printer_idle(status, xy_interlocked=True)
+        return native
+
+    def check_start(self, status, *, allow_unhomed=False):
+        if status.get('armed') is not False:
+            raise DockError('Release the toolchange test lock before starting')
+        if not status.get('ready'):
+            if allow_unhomed and status.get('home_xy_needed') is True:
+                return
+            raise DockError(status.get('reason') or 'The carriage is unavailable')
+
+    def wait_for_idle(self):
+        # IdleTimeout can lag a completed XY move while the G-code mutex is held.
+        deadline = time.monotonic() + 3.
+        while True:
+            self.dock.check()
+            idle = request('/printer/objects/query?idle_timeout=state', timeout=.65)['status']['idle_timeout']
+            if idle['state'] != 'Printing':
+                break
+            if time.monotonic() >= deadline:
+                raise DockError('Carriage did not report idle after movement')
+            time.sleep(.10)
+        require_idle()
+
+    def read(self, client):
+        with self.dock.lock:
+            pending = self.dock.pending
+            if pending and pending['action'] == 'dock2_swap' and pending['client'] == client:
+                self.dock.lease = time.monotonic() + PHONE_HOME_S
+            geometry = self.dock_settings()
+            pilot = read_calibration(self.offset_result_path('pilot')) or {}
+            qualified = (pilot.get('version') == OFFSET_VERSION and pilot.get('outcome') == 'passed'
+                         and pilot.get('dock_geometry') == {str(bank): dock for bank, dock in geometry.items()})
+            job = self.job
+            if job and any(field in job for field in ('offset_calibration', 'filament_service', 'manual_exchange')):
+                # Both touchscreen views poll this endpoint throughout an attended run.
+                # The full samples, lift reports, and command history are saved with the result.
+                job = {key: job[key] for key in ATTENDED_DISPLAY_FIELDS if key in job}
+            return {'available': self.dock.enabled, 'busy': self.dock.motion_lock.locked(),
+                    'offset_calibration': OFFSET_VERSION, 'offset_pilot_passed': qualified,
+                    'filament_service': AUX_SERVICE_VERSION,
+                    'job': copy.deepcopy(job), 'calibrated_x': coordinates(geometry), 'dock_setup': geometry,
+                    'dock_taught': {bank: self.taught(bank) for bank in (2, 3)}}
+
+    def command(self, action, *, moving=False, down_hold=None, **parameters):
+        script = ' '.join([GCODE, 'ACTION=' + action, *(f'{key}={value}' for key, value in parameters.items())])
+        monitor = (action in ('AUX', 'WRAP_SWEEP', 'STAGE', 'CROSS_STAGE', 'WIPE', 'HOME_XY')
+                   or (action == 'ARM' and moving) or action in OFFSET_ACTIONS | AUX_SERVICE_ACTIONS)
+        finished = threading.Event() if monitor else None
+        watcher = None
+        with self.dock.lock:
+            self.dock.check()
+            self.xy_active = moving
+        try:
+            if finished is not None:
+                watcher = threading.Thread(target=self.watch_xy_motion, args=(finished, down_hold), daemon=True)
+                watcher.start()
+            attended = action in OFFSET_ACTIONS | AUX_SERVICE_ACTIONS or bool(
+                {'CALIBRATE', 'SERVICE'} & parameters.keys())
+            timeout = 235. if attended else 120.
+            if request('/printer/gcode/script', {'script': script}, timeout=timeout) != 'ok':
+                raise DockError('Klipper did not acknowledge the toolchange leg')
+            acknowledged = time.monotonic()
+        except TimeoutError:
+            if attended:
+                request('/printer/emergency_stop', {}, timeout=3.)
+            raise
+        finally:
+            with self.dock.lock:
+                if finished is not None:
+                    finished.set()
+                self.xy_active = False
+            if watcher is not None and watcher.ident is not None:
+                watcher.join()
+        self.dock.check()
+        if action in ('AUX', 'WRAP_SWEEP', 'STAGE', 'CROSS_STAGE', 'STOCK', 'WIPE'):
+            event = {'action': action, 'ack_s': acknowledged, 'ready_s': time.monotonic()}
+            event.update({key.lower(): parameters[key] for key in ('TOOL', 'PATH') if key in parameters})
+            with self.dock.lock:
+                if self.job is not None:
+                    events = self.job.setdefault('xy_handoffs', [])
+                    events.append(event)
+                    del events[:-64]
+
+    def watch_xy_motion(self, finished, down_hold):
+        # Poll the touchscreen lease and verify powered hold when the dock is DOWN.
+        while not finished.wait(.10):
+            try:
+                with self.dock.lock:
+                    if finished.is_set() or self.dock.abort.is_set():
+                        return
+                    self.dock.check()
+                if down_hold is not None:
+                    down_hold.verify()
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                with self.dock.lock:
+                    if self.dock.abort.is_set():
+                        return
+                    self.dock.abort_message = str(exc)
+                    self.dock.abort.set()
+                    stopping_xy = self.xy_active and not finished.is_set()
+                if stopping_xy:
+                    try:
+                        request('/printer/emergency_stop', {}, timeout=3.)
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as stop_error:
+                        with self.dock.lock:
+                            self.dock.abort_message += f' Emergency stop request failed. {stop_error}'
+                return
+
+    def progress(self, message):
+        with self.dock.lock:
+            self.job['stage'] = message
+            self.job['steps'].append(message)
+            if self.job.get('wrapping'):
+                del self.job['steps'][:-24]
+
+    def confirm_home(self):
+        self.accept.clear()
+        self.progress('Dock and carriage interface clear? About to home X/Y.')
+        with self.dock.lock:
+            self.confirmation = uuid4().hex
+            self.job['confirmation'] = self.confirmation
+            self.job['confirmation_kind'] = 'home_xy'
+        while not self.accept.wait(.1):
+            self.dock.check()
+        self.dock.check()
+        with self.dock.lock:
+            self.confirmation = self.job['confirmation'] = None
+            self.job['confirmation_kind'] = None
+
+    def sweep(self, tool, token, settings):
+        self.dock.check()
+        self.require_clear('UP')
+        self.progress(f'Sweeping the bed with T{tool}')
+        self.command('WRAP_SWEEP', moving=True, TOKEN=token, TOOL=tool, PERCENT=settings['percent'])
+        self.require_clear('UP')
+        with self.dock.lock:
+            self.job['sweeps'] += 1
+
+    def wrap_test(self, visit, token, settings):
+        tool = 7
+        visit((('PICK', tool),))
+        while True:
+            self.sweep(tool, token, settings)
+            next_tool = 8 if tool == 7 else 7
+            visit((('PLACE', tool), ('PICK', next_tool)))
+            tool = next_tool
+
+    def stop(self, client):
+        with self.dock.lock:
+            pending = self.dock.pending
+            if not pending or pending['action'] != 'dock2_swap' or pending['client'] != client:
+                return
+            self.dock.abort_message = 'Toolchange test stopped by operator'
+            self.dock.abort.set()
+            current_xy = self.xy_active
+        if current_xy:
+            request('/printer/emergency_stop', {}, timeout=3.)
+
+    def perform(self, bank, action, client, speed, accel, *, session=None, down_hold=None, resume_from=None):
+        with self.dock.lock:
+            refs = self.dock.refs[bank]
+            left_cw = refs.get('left', {}).get('cw')
+            right_cw = refs.get('right', {}).get('cw')
+        if type(left_cw) is not bool or type(right_cw) is not bool or left_cw == right_cw:
+            raise DockError(f'Run Dock {bank} Home/Level first.')
+        command = {'action': action, 'id': uuid4().hex, 'client': client,
+                   'dock': bank, 'side': 'both', 'down_cw': 'left' if left_cw else 'right'}
+        if action != 'probe':
+            command.update(speed=speed, accel=accel, clear=True)
+        validate(command)
+        check_ready = require_idle if action == 'probe' else lambda: self.require_lift_ready(bank)
+        result = {'id': command['id'], 'dock': bank, 'action': action, 'side': 'both'}
+        try:
+            self.dock.check()
+            check_ready()
+            connection = bus_session(self.dock.bench) if session is None else nullcontext(session)
+            with connection as (iface, bus):
+                self.dock.operate(iface, bus, command, result, check_ready=check_ready,
+                                  down_hold=down_hold, resume_from=resume_from)
+            self.dock.check()
+            if action != 'probe':
+                expected = 'held' if action == 'go_down' else 'parked'
+                if not result.get(expected) or result.get('outcome') != 'in position':
+                    raise DockError(f'Dock {bank} did not reach its taught endpoint with {expected} state verified.')
+        except Exception as exc:
+            result['error'] = str(exc)
+            raise
+        finally:
+            if down_hold is not None:
+                with self.dock.lock:
+                    self.job['lifts'].append(result)
+                    if self.job.get('wrapping'):
+                        del self.job['lifts'][:-12]
+        return result
+
+    def verify_raised(self, banks, settings):
+        with self.dock.lock:
+            verify = [bank for bank in (2, 3) if bank in banks or self.taught(bank)]
+        for bank in verify:
+            self.perform(bank, 'probe', settings['client'], settings['lift_speed'], settings['lift_accel'])
+            with self.dock.lock:
+                errors = []
+                for side in ('left', 'right'):
+                    ref = self.dock.refs[bank].get(side)
+                    data = self.dock.readings[bank].get(side)
+                    if (not ref or not data or ref.get('down') is None or data.get('restore_pending')
+                            or data['flags'] & self.dock.bench.STATUS_FAULTS
+                            or abs(data['position'] - ref['up']) > round(ref['ppm'] * .30)):
+                        raise DockError(f'Dock {bank} {side} must be parked at its taught UP endpoint')
+                    errors.append((data['position'] - ref['up']) * ref['sign'] / ref['ppm'])
+                if abs(errors[0] - errors[1]) > .30 + 1e-6:
+                    raise DockError(f'Dock {bank} UP endpoint skew exceeds 0.30 mm')
+
+    def calibration_resume_position(self, bank, token):
+        self.dock.check()
+        native = self.require_lift_ready(bank)
+        if native.get('offset_calibration') != OFFSET_VERSION or native.get('offset_error'):
+            raise DockError(native.get('offset_error') or 'The XYZ calibration session is unavailable.')
+        lease = request(OFFSET_NATIVE + 'lease', {'session': token}, timeout=.65)
+        if lease.get('active') is not True or lease.get('error'):
+            raise DockError(lease.get('error') or 'Klipper no longer owns this XYZ calibration session.')
+        head = request('/printer/objects/query?toolhead=homed_axes,position,extruder',
+                       timeout=.65)['status']['toolhead']
+        xyz = head.get('position', ())[:3]
+        if (set(head.get('homed_axes', '')) != set('xyz') or len(xyz) != 3
+                or not all(map(number, xyz))):
+            raise DockError('XYZ homing must still be valid to continue calibration.')
+        self.dock.check()
+        return tuple(xyz), native['stock'], head.get('extruder'), native['offset_plate_check']
+
+    def pause_calibration_lift(self, bank, action, token, session, fault):
+        with self.dock.lock:
+            if not self.job.get('offset_calibration'):
+                raise fault
+            result = self.job['lifts'][-1]
+            stopped = result.get('final', {})
+            if (result['dock'] != bank or result['action'] != action
+                    or not result.get('parked') or not result.get('reference_retained')
+                    or set(stopped) != {'left', 'right'}):
+                raise fault
+        positions = dict(zip(NODES[bank], (stopped['left'], stopped['right'])))
+        before = self.calibration_resume_position(bank, token)
+        verify_paused_lift(self.dock, session[1], bank, action, positions)
+        direction = action[3:].upper()
+        self.calibration_confirm('lift_resume', f'Calibration paused at Dock {bank} {direction}. {fault} '
+                                 'Both racks are braked. Keep hands clear and acknowledge to continue.')
+        if self.calibration_resume_position(bank, token) != before:
+            raise DockError('The carriage, bed, or calibration session changed during the pause.')
+        verify_paused_lift(self.dock, session[1], bank, action, positions)
+        self.dock.check()
+        self.progress(f'Continuing Dock {bank} {direction} after the clearance and encoder checks.')
+        return positions
+
+    def lift(self, height, token, settings, session, down_hold):
+        bank = down_hold.bank
+        self.progress(f'{"Raising" if height == "UP" else "Lowering"} Dock {bank}')
+        with self.dock.lock:
+            self.dock.pending['dock'] = bank
+        self.command('LIFT', TOKEN=token, DOCK=bank, POSITION='MOVING')
+        action = f'go_{height.lower()}'
+        resume_from = None
+        while True:
+            try:
+                self.perform(bank, action, settings['client'], settings['lift_speed'], settings['lift_accel'],
+                             session=session, down_hold=down_hold, resume_from=resume_from)
+                break
+            except PositionFeedbackFault as fault:
+                resume_from = self.pause_calibration_lift(bank, action, token, session, fault)
+        self.command('LIFT', TOKEN=token, DOCK=bank, POSITION=height)
+        self.require_clear(height, bank if height == 'DOWN' else None)
+
+    def aux(self, path, tool, token, settings, calibrated, down_hold, *, verify_holds=None):
+        guard = down_hold if verify_holds is None else verify_holds
+        guard.verify()
+        self.progress(f'{"Picking" if path == "PICK" else "Placing"} T{tool} on Dock {down_hold.bank}')
+        self.command('AUX', moving=True, down_hold=guard, TOKEN=token, TOOL=tool, PATH=path,
+                     X=f'{calibrated[tool]:.4f}', PERCENT=settings['percent'])
+        guard.verify()
+
+    def stage(self, tool, token, settings):
+        bank = tool_dock(tool)
+        self.progress('Staging for the stock dock' if bank is None else f'Staging for Dock {bank}')
+        self.command('STAGE', moving=True, TOKEN=token, TOOL=tool, PERCENT=settings['percent'])
+        clearance = self.require_clear('UP')
+        if clearance.get('staged_dock') != (1 if bank is None else bank):
+            raise DockError('Klipper did not verify the requested staging position.')
+
+    def visit(self, bank, actions, token, settings, calibrated):
+        self.stage(actions[0][1], token, settings)
+        with bus_session(self.dock.bench) as session:
+            down_hold = PoweredDown(self.dock, bank, session[1])
+            try:
+                self.lift('DOWN', token, settings, session, down_hold)
+                self.progress(f'Dock {bank} DOWN with both motors holding')
+                for path, tool in actions:
+                    if path == 'WIPE':
+                        self.cold_wipe(tool, token, calibrated, down_hold)
+                    else:
+                        observe = settings.get('observe')
+                        if observe:
+                            observe('before', path, tool, down_hold)
+                        if observe and path=='PICK' and settings.get('finish_pair') and settings['finish_pair']():
+                            break
+                        self.aux(path, tool, token, settings, calibrated, down_hold)
+                        if observe:
+                            observe('after', path, tool, down_hold)
+                        if self.job.get('manual_exchange'):
+                            check = 'latched to the carriage' if path == 'PICK' else 'seated on its dock'
+                            self.calibration_confirm('manual_transfer',
+                                                     f'Confirm T{tool} is {check} and the carriage is clear. '
+                                                     'Keep hands clear of the rack.', down_hold=down_hold)
+                            self.record_latch(f'{path.lower()}_T{tool}')
+                            down_hold.verify()
+                            self.command('MANUAL_CONFIRM', TOKEN=token, PATH=path, TOOL=tool)
+                if settings.get('before_raise'):
+                    settings['before_raise'](down_hold)
+                self.lift('UP', token, settings, session, down_hold)
+            except Exception as exc:
+                try:
+                    parked = down_hold.recover()
+                except Exception as park_error:
+                    raise DockError(f'{exc} Powered-hold recovery failed. {park_error}') from exc
+                if parked is not None:
+                    with self.dock.lock:
+                        self.job['fault_park'] = parked
+                raise
+
+    def stock(self, path, tool, token, settings):
+        self.stage(tool, token, settings)
+        self.progress(f'{"Picking" if path == "PICK" else "Parking"} stock T{tool}')
+        self.command('STOCK', moving=True, TOKEN=token, TOOL=tool, PATH=path,
+                     PERCENT=settings['percent'])
+
+    def change(self, path, tool, token, settings, calibrated):
+        bank = tool_dock(tool)
+        if bank is None:
+            self.stock('PARK' if path == 'PLACE' else path, tool, token, settings)
+        else:
+            self.visit(bank, ((path, tool),), token, settings, calibrated)
+
+    def check_cross_lift(self, step, destinations, previous):
+        status = request(PRINTER_QUERY + '&' + OBJECT, timeout=.65)['status']
+        native = status.get(OBJECT, {})
+        states = {**previous, **dict.fromkeys(destinations, 'MOVING')}
+        position = native.get('xy')
+        clearance = native.get('cross_clear_y')
+        if (native.get('revision') != NATIVE_REVISION or native.get('armed') is not True
+                or native.get('ready') is not True or native.get('stock') is not None
+                or native.get('lift') != 'MOVING' or native.get('cross_step') != step
+                or native.get('dock_lifts') != {str(bank): state for bank, state in states.items()}
+                or not isinstance(position, list) or len(position) != 2 or not number(position[1])
+                or not number(clearance) or position[1] > clearance + 1e-6
+                or (len(destinations) == 2 and clearance > 1.0)):
+            raise DockError('The cross-dock lift or carriage clearance could not be verified.')
+        check_printer_idle(status, xy_interlocked=True)
+
+    def cross_lift(self, step, destinations, states, token, settings, lifts):
+        if destinations == {2: 'DOWN', 3: 'DOWN'}:
+            label = 'Lowering Docks 2 and 3 together'
+        elif destinations == {2: 'UP', 3: 'DOWN'}:
+            label = 'Raising Dock 2 and lowering Dock 3 together'
+        else:
+            (bank, endpoint), = destinations.items()
+            label = f'{"Raising" if endpoint == "UP" else "Lowering"} Dock {bank}'
+        self.progress(label)
+        with self.dock.lock:
+            self.dock.pending['dock'] = next(iter(destinations)) if len(destinations) == 1 else None
+        self.command('CROSS_LIFT', TOKEN=token, STEP=step, PHASE='BEGIN')
+        reports = []
+        try:
+            lifts.move(destinations, settings, lambda: self.check_cross_lift(step, destinations, states), reports)
+        finally:
+            with self.dock.lock:
+                self.job['lifts'].extend(copy.deepcopy(reports))
+        self.command('CROSS_LIFT', TOKEN=token, STEP=step, PHASE='COMPLETE')
+        states.update(destinations)
+
+    def cross_change(self, source, target, token, settings, calibrated):
+        source_bank, target_bank = tool_dock(source), tool_dock(target)
+        moves = CROSS_MOVES[source_bank]
+        states = {2: 'UP', 3: 'UP'}
+        self.progress(f'Staging for Dock {source_bank} to Dock {target_bank}')
+        self.command('CROSS_STAGE', moving=True, TOKEN=token, TOOL=source, TARGET=target,
+                     PERCENT=settings['percent'])
+        with bus_session(self.dock.bench) as session:
+            lifts = CrossDockLifts(self.dock, session)
+            try:
+                self.cross_lift('LOWER', moves['LOWER'], states, token, settings, lifts)
+                self.aux('PLACE', source, token, settings, calibrated, lifts.holds[source_bank], verify_holds=lifts)
+                self.cross_lift('TRANSFER', moves['TRANSFER'], states, token, settings, lifts)
+                self.aux('PICK', target, token, settings, calibrated, lifts.holds[target_bank], verify_holds=lifts)
+                self.cross_lift('RAISE', moves['RAISE'], states, token, settings, lifts)
+                self.require_clear('UP')
+            except Exception as exc:
+                try:
+                    parked = lifts.recover()
+                except Exception as park_error:
+                    raise DockError(f'{exc} Cross-dock recovery failed. {park_error}') from exc
+                if parked:
+                    with self.dock.lock:
+                        self.job['fault_park'] = parked
+                raise
+
+    def test_sequence(self, tools, stock, token, settings, calibrated):
+        if stock == tools[0]:
+            self.stage(tools[0], token, settings)
+        else:
+            self.change('PICK', tools[0], token, settings, calibrated)
+        for tool, next_tool in zip(tools, tools[1:]):
+            self.sweep(tool, token, settings)
+            bank, next_bank = tool_dock(tool), tool_dock(next_tool)
+            if bank is not None and bank == next_bank:
+                self.visit(bank, (('PLACE', tool), ('PICK', next_tool)), token, settings, calibrated)
+            elif settings.get('overlap') and bank is not None and next_bank is not None:
+                self.cross_change(tool, next_tool, token, settings, calibrated)
+            else:
+                self.change('PLACE', tool, token, settings, calibrated)
+                self.change('PICK', next_tool, token, settings, calibrated)
+        self.sweep(tools[-1], token, settings)
+        self.change('PLACE', tools[-1], token, settings, calibrated)
+
+    def confirm_cold_wipe(self, tool, feature, down_hold):
+        status = self.native(timeout=.65)
+        if (not status.get('ready') or status.get('lift') != 'DOWN'
+                or status.get('active_dock') != down_hold.bank):
+            raise DockError('Could not verify the wipe approach. Keep the dock lowered.')
+        x, y = status['xy']
+        hot = bool(self.job.get('offset_calibration'))
+        self.progress(f'T{tool} {feature} approach at X{x:.2f} Y{y:.2f}.'
+                      + (' Confirm hands are clear before the hot wipe.' if hot else ''))
+        self.accept.clear()
+        with self.dock.lock:
+            self.confirmation = uuid4().hex
+            self.job['confirmation'] = self.confirmation
+            self.job['confirmation_kind'] = 'calibration_wipe' if hot else 'cold_wipe'
+        deadline = time.monotonic() + 120. if hot else None
+        try:
+            while True:
+                self.dock.check()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise DockError('Calibration wipe confirmation timed out.')
+                down_hold.verify()
+                if self.accept.wait(.20):
+                    self.dock.check()
+                    down_hold.verify()
+                    return
+        finally:
+            with self.dock.lock:
+                self.confirmation = self.job['confirmation'] = None
+                self.job['confirmation_kind'] = None
+
+    def cold_wipe(self, tool, token, calibrated, down_hold):
+        for feature, approach, stroke in (
+                ('PTFE cutoff', 'CUTOFF_APPROACH', 'CUTOFF'),
+                ('brush', 'BRUSH_APPROACH', 'BRUSH')):
+            parameters = {'TOKEN': token, 'TOOL': tool, 'X': f'{calibrated[tool]:.4f}'}
+            down_hold.verify()
+            self.progress(f'Approaching the T{tool} {feature}.')
+            self.command('WIPE', moving=True, down_hold=down_hold, STEP=approach, **parameters)
+            if not self.job.get('filament_service'):
+                self.confirm_cold_wipe(tool, feature, down_hold)
+            percent = 50 if stroke == 'BRUSH' else 100
+            self.progress(f'Running the T{tool} {feature} at {percent}%.')
+            self.command('WIPE', moving=True, down_hold=down_hold, STEP=stroke, **parameters)
+        down_hold.verify()
+
+    def run(self, settings, calibrated, geometry):
+        token = uuid4().hex
+        armed = False
+        homing = False
+        tools = settings['tools']
+        source = tools[0]
+        banks = {bank for bank in map(tool_dock, tools) if bank is not None}
+        try:
+            require_idle()
+            status = self.native()
+            if status.get('wrap_sweep') is not True:
+                raise DockError('The active Klipper helper needs the bed sweep update')
+            if settings.get('wipe') and (
+                    status.get('cold_wipe_percent') != 100
+                    or status.get('cold_wipe_min_z_mm') != 7.0
+                    or status.get('cold_wipe_brush_speed_mm_s') != 5000.0 / 60.0
+                    or status.get('cold_wipe_brush_accel_mm_s2') != 5000.0):
+                raise DockError('The Cold Wipe Test v0.1.4 helper is unavailable.')
+            self.check_start(status, allow_unhomed=True)
+            self.verify_raised(banks, settings)
+            if status.get('home_xy_needed') is True or (banks and status.get('bed_reference') is False):
+                self.confirm_home()
+                self.verify_raised(banks, settings)
+                self.progress('Lowering the bed and homing X/Y')
+                homing = True
+                self.command('HOME_XY', moving=True, CLEAR=1)
+                self.wait_for_idle()
+            status = self.native()
+            if status.get('ready') is True and status.get('armed') is False:
+                homing = False
+            self.check_start(status)
+            stock = status['stock']
+            # Keep recovery available if the command executes but its HTTP response is lost.
+            armed = True
+            points = {f'D{bank}_{key}': geometry[bank][field] if bank in banks else 0
+                      for bank in FIRST_TOOL for key, field in (('CLEAR', 'clear_y'), ('SEAT', 'seat_y'))}
+            if settings.get('wipe'):
+                points['WIPE'] = 1
+            elif (status.get('demo_latch') == '0.1.0' and tools == (1, 5, 9)
+                  and not settings.get('overlap')):
+                points['LATCH_DEMO'] = 1
+                self.progress('Checking the carriage latch for the attended T1/T5/T9 cold test')
+            self.command('ARM', moving=bool(banks), TOKEN=token, CLEAR=1,
+                         DOCKS=sum(1 << (bank - 2) for bank in banks), **points)
+            if stock is not None and stock != source:
+                self.stock('PARK', stock, token, settings)
+            if settings.get('wipe'):
+                self.visit(tool_dock(source), (('PICK', source), ('WIPE', source), ('PLACE', source)),
+                           token, settings, calibrated)
+            elif settings['action'] == 'wrap_start':
+                self.wrap_test(lambda actions: self.visit(2, actions, token, settings, calibrated), token, settings)
+            else:
+                self.test_sequence(tools, stock, token, settings, calibrated)
+            if source in STOCK:
+                self.stock('PICK', source, token, settings)
+            self.command('END', TOKEN=token)
+            if self.native().get('armed') is not False:
+                raise DockError('Klipper did not release the completed test interlock')
+            armed = False
+            self.progress(f'Test complete. Stock T{source} attached.'
+                          if source in STOCK else 'Test complete. Carriage empty. Both docks UP.')
+            with self.dock.lock:
+                self.job['phase'] = 'complete'
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+            with self.dock.lock:
+                self.job.update(phase='failed', stage=str(exc), needs_release=armed or homing)
+        finally:
+            with self.dock.lock:
+                self.confirmation = self.job['confirmation'] = None
+                self.job['confirmation_kind'] = None
+                result = copy.deepcopy(self.job)
+            try:
+                save_json(self.report, result)
+            except OSError:
+                pass
+            finally:
+                with self.dock.lock:
+                    self.dock.pending = None
+                    self.dock.motion_lock.release()
+
+    def start(self, value, client):
+        wrapping = value.get('action') == 'wrap_start'
+        if wrapping:
+            if set(value) != {'action', 'percent', 'lift_speed', 'lift_accel', 'clear', 'id'}:
+                raise DockError('Unexpected wrapping test fields', 400)
+            value = dict(value, source=7, target=8)
+        required = {'action', 'source', 'target', 'percent', 'lift_speed', 'lift_accel', 'clear', 'id'}
+        wiping = value.get('wipe', False)
+        if type(wiping) is not bool or not required <= set(value) <= required | {'third', 'overlap', 'wipe'}:
+            raise DockError('Unexpected toolchange test fields', 400)
+        source, target = value['source'], value['target']
+        if wiping:
+            if (set(value) != required | {'wipe'} or value['action'] != 'start'
+                    or source not in (*DOCK2_TOOLS, *DOCK3_TOOLS) or source != target or value['percent'] != 100):
+                raise DockError('Select one AUX tool at 100% for the cold wipe test.', 400)
+            tools = (source,)
+        else:
+            tools = (source, target, value['third']) if 'third' in value else (source, target)
+        if (any(type(tool) is not int or tool not in TOOLS for tool in tools)
+                or any(tool == following for tool, following in zip(tools, tools[1:]))
+                or any(type(value[key]) is not int or value[key] not in allowed for key, allowed in
+                       (('percent', PERCENTS), ('lift_speed', LIFT_SPEEDS), ('lift_accel', LIFT_ACCELS)))
+                or value['clear'] is not True or not valid_id(value['id'])):
+            raise DockError('Select different consecutive tools, speed presets, and confirm clearance', 400)
+        overlap = value.get('overlap', False)
+        banks = tuple(map(tool_dock, tools))
+        if type(overlap) is not bool or (overlap and not any(
+                {left, right} == {2, 3} for left, right in zip(banks, banks[1:]))):
+            raise DockError('Lift overlap requires consecutive tools from Dock 2 and Dock 3.', 400)
+        settings = {**value, 'tools': tools, 'client': client, 'overlap': overlap}
+        with self.dock.lock:
+            if self.last_request and self.last_request['id'] == value['id']:
+                if self.last_request != settings:
+                    raise DockError('Request ID was already used')
+                return
+            if self.job and self.job['needs_release']:
+                raise DockError('Inspect the printer and release the test lock before retrying')
+            geometry = self.dock_settings()
+            calibrated = coordinates(geometry)
+            for bank in dict.fromkeys(map(tool_dock, tools)):
+                if bank is None:
+                    continue
+                if not self.taught(bank):
+                    raise DockError(f'Run Dock {bank} Home/Level before testing')
+                dock = geometry[bank]
+                if dock['first_x'] is None:
+                    raise DockError(f'Set T{FIRST_TOOL[bank]} X in Dock {bank} setup')
+                if (dock['clear_y'] is None or dock['seat_y'] is None
+                        or dock['clear_y'] >= dock['seat_y']):
+                    raise DockError(f'Set Dock {bank} Safe Y and Pick Y before testing')
+            if not self.dock.motion_lock.acquire(blocking=False):
+                raise DockError('Finish the current printer or dock action')
+            self.dock.abort.clear()
+            self.dock.abort_message = ''
+            self.dock.lease = time.monotonic() + PHONE_HOME_S
+            self.dock.pending = {'id': value['id'], 'client': client, 'dock': None, 'side': 'both',
+                                 'action': 'dock2_swap', 'stage': 'Supervised toolchange test'}
+            self.job = {'phase': 'running', 'stage': 'Checking lift positions and stock tools',
+                        'steps': [], 'lifts': [], 'confirmation': None, 'confirmation_kind': None,
+                        'needs_release': False, 'sweeps': 0,
+                        'source': source, 'target': target, 'third': value.get('third'),
+                        'percent': value['percent'], 'overlap': overlap}
+            if wrapping:
+                self.job['wrapping'] = True
+            if wiping:
+                self.job['cold_wipe'] = True
+            try:
+                threading.Thread(target=self.run, args=(settings, calibrated, geometry), daemon=True).start()
+            except RuntimeError:
+                self.dock.pending = None
+                self.job = None
+                self.dock.motion_lock.release()
+                raise
+            self.last_request = settings
+
+    def dispatch(self, value, client):
+        action = value.get('action')
+        if action == 'calibration_start':
+            self.calibration_start(value, client)
+        elif action == 'filament_start':
+            self.filament_start(value, client)
+        elif action == 'filament_choice':
+            self.filament_choice(value, client)
+        elif action == 'manual_start':
+            self.manual_start(value, client)
+        elif action == 'manual_recover':
+            self.manual_recover(value)
+        elif action in ('start', 'wrap_start'):
+            self.start(value, client)
+        elif action == 'confirm' and set(value) == {'action', 'confirmation'}:
+            with self.dock.lock:
+                pending = self.dock.pending
+                if (not pending or pending['action'] != 'dock2_swap' or pending['client'] != client
+                        or self.confirmation is None or value['confirmation'] != self.confirmation):
+                    raise DockError('The homing confirmation changed. Read the current step.')
+                self.accept.set()
+        elif action == 'stop' and set(value) == {'action'}:
+            self.stop(client)
+        elif action in ('dock_setup', 'release'):
+            self.setup(value)
+        else:
+            raise DockError('Expected a toolchange test action', 400)
+
+    def save_dock_settings(self, value):
+        bank, field = value.get('dock'), value.get('point')
+        if (type(bank) is not int or bank not in FIRST_TOOL or not isinstance(field, str)
+                or field not in DOCK_FIELDS or set(value) not in (
+                    {'action', 'dock', 'point'}, {'action', 'dock', 'point', 'value'})):
+            raise DockError('Select a dock and one setup coordinate', 400)
+        require_idle()
+        native = self.native()
+        if not native.get('ready') or native.get('armed') or native.get('stock') is not None:
+            raise DockError('Home X/Y, park any stock tool and release the test lock before teaching')
+        first_x = field == 'first_x'
+        axis = 0 if first_x else 1
+        coordinate = value.get('value', native['xy'][axis])
+        low, high = native['xy_min'][axis], native['xy_max'][axis]
+        if not number(coordinate) or not low <= coordinate <= high:
+            raise DockError(f'Dock {bank} {"X" if first_x else "Y"} is outside machine travel')
+        with self.dock.lock:
+            geometry = self.dock_settings()
+            dock = geometry[bank]
+            if first_x:
+                y = dock['seat_y']
+                if y is None:
+                    raise DockError(f'Set Dock {bank} Pick Y before teaching T{FIRST_TOOL[bank]} X')
+                if 'value' not in value and abs(native['xy'][1] - y) > .50:
+                    raise DockError(f'Align the empty carriage at Pick Y{y:g} before capturing X')
+                if not valid_anchor(coordinate) or round(coordinate + max(STOCK_SPACING.values()), 3) > high:
+                    raise DockError(f'T{FIRST_TOOL[bank]} X must place all four stations within their travel range')
+            dock[field] = round(coordinate, 3)
+            if (dock['clear_y'] is not None and dock['seat_y'] is not None
+                    and dock['clear_y'] >= dock['seat_y']):
+                raise DockError(f'Dock {bank} Safe Y must be forward of Pick Y')
+            save_json(self.calibration, geometry)
+
+    def setup(self, value):
+        action = value['action']
+        if not self.dock.motion_lock.acquire(blocking=False):
+            raise DockError('Finish the current printer or dock action')
+        try:
+            if action == 'release':
+                if set(value) != {'action', 'clear'} or value['clear'] is not True:
+                    raise DockError('Inspect the tool and dock before releasing the interlock')
+                empty_aux_guard()
+                if request('/printer/gcode/script', {'script': f'{GCODE} ACTION=RELEASE CLEAR=1'}) != 'ok':
+                    raise DockError('Klipper did not release the test interlock')
+                if self.native().get('armed') is not False:
+                    raise DockError('Klipper still reports the toolchange interlock armed')
+                with self.dock.lock:
+                    if self.job:
+                        self.job['needs_release'] = False
+                return
+            self.save_dock_settings(value)
+        finally:
+            self.dock.motion_lock.release()
+
+
+OFFSET_TOUCHSCREEN = @@offset_base@@
+FILAMENT_TOUCHSCREEN = @@filament_base@@
+
+from x12_setup import SetupAPI, empty_aux_guard, check_idle_snapshot
+
+class Dock2SwapAPI(SetupAPI):
+
+    def calibration_touchtarget(self):
+        if (self.path not in ('/', '/index.html', '/u1x12-offset-calibration.js', '/u1x12-filament-service.js',
+                              MANUAL_SCRIPT)
+                or self.control is None or not self.control.managed or self.can_dock is None
+                or self.headers.get_all('Host') != [f'127.0.0.1:{self.server.server_port}']):
+            return False
+        if self.path == '/u1x12-offset-calibration.js':
+            content, kind = OFFSET_TOUCHSCREEN.encode(), 'text/javascript; charset=utf-8'
+        elif self.path == '/u1x12-filament-service.js':
+            content, kind = FILAMENT_TOUCHSCREEN.encode(), 'text/javascript; charset=utf-8'
+        elif self.path == MANUAL_SCRIPT:
+            try:
+                content = Path(__file__).with_name('manual_toolheads.js').read_bytes()
+            except OSError:
+                return False
+            kind = 'text/javascript; charset=utf-8'
+        else:
+            try:
+                source = (Path(self.directory) / 'index.html').read_bytes()
+            except OSError:
+                return False
+            closing = source.lower().rfind(b'</body>')
+            if closing < 0:
+                return False
+            include = (b'<script defer src="/u1x12-offset-calibration.js"></script>'
+                       b'<script defer src="/u1x12-filament-service.js"></script>'
+                       b'<script defer src="/u1x12-manual-toolheads.js"></script><script defer src="/x12-setup.js"></script>')
+            content = source[:closing] + include + source[closing:]
+            kind = 'text/html; charset=utf-8'
+        self.send_response(200)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(content)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(content)
+        return True
+
+    def swap_client(self):
+        host = '127.0.0.1:' + str(self.server.server_port)
+        clients = self.headers.get_all('X-U1X8-Client') or []
+        if (self.headers.get_all('Host') == [host] and len(clients) == 1 and valid_id(clients[0])
+                and self.headers.get_all('X-U1X8-Action') == ['dock2-swap']
+                and self.control is not None and self.control.managed and self.can_dock is not None):
+            return clients[0]
+        return None
+
+    def do_GET(self):
+        if self.calibration_touchtarget():
+            return
+        if self.path not in (PATH, MANUAL_PATH):
+            return super().do_GET()
+        client = self.swap_client()
+        if not client:
+            return self.json_reply(403, {'error': 'Open the managed touchscreen'})
+        try:
+            if self.path == MANUAL_PATH:
+                return self.json_reply(200, self.can_dock.swap_test.read_manual(client))
+            return self.json_reply(200, self.can_dock.swap_test.read(client))
+        except (DockError, OSError, ValueError) as exc:
+            return self.json_reply(409, {'error': str(exc)})
+
+    def do_POST(self):
+        if self.path != PATH:
+            return super().do_POST()
+        client = self.swap_client()
+        origin = 'http://127.0.0.1:' + str(self.server.server_port)
+        if not client or self.headers.get_all('Origin') != [origin]:
+            return self.json_reply(403, {'error': 'Use the managed touchscreen for toolchange tests'})
+        try:
+            lengths = self.headers.get_all('Content-Length') or []
+            length = int(lengths[0]) if len(lengths) == 1 else -1
+            if (not 1 <= length <= 512 or self.headers.get('Transfer-Encoding')
+                    or self.headers.get_content_type() != 'application/json'):
+                raise ValueError('Unexpected request')
+            self.connection.settimeout(2)
+            raw = self.rfile.read(length)
+            pairs = json.loads(raw, object_pairs_hook=list)
+            if len(raw) != length or not raw.lstrip().startswith(b'{') or len({k for k, _ in pairs}) != len(pairs):
+                raise ValueError('Invalid request object')
+            self.can_dock.swap_test.dispatch(dict(pairs), client)
+        except DockError as exc:
+            return self.json_reply(exc.status, {'error': str(exc)})
+        except (TypeError, ValueError, OSError, KeyError) as exc:
+            return self.json_reply(400, {'error': str(exc)})
+        return self.json_reply(200, {'accepted': True})

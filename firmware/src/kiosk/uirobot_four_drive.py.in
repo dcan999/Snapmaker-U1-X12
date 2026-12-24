@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Address and check four unloaded U1-X12 bench drives on one UCAN."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import signal
+import socket
+import subprocess
+import sys
+import zlib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from types import ModuleType
+
+
+NODES = {2: (7, 8), 3: (5, 6)}  # Left, right.
+KNOWN = {5: @@drive_5@@, 6: @@drive_6@@}
+MODEL = bytes.fromhex('22500902')  # Model bytes read from the original 5756CMB.
+CANDIDATE_NODES = tuple(sorted(node for pair in NODES.values() for node in pair))
+LABELS = {node: f'D{dock}{side}D'
+          for dock, nodes in NODES.items() for node, side in zip(nodes, 'LR')}
+MICROSTEPS = (1, 2, 4, 8, 16, 32, 64, 128)
+LOCK = '/tmp/u1x12-uirobot-swap-bench.lock'
+
+RELEASES = @@helpers@@
+
+
+class CheckError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Identity:
+    node: int
+    serial: int
+    configured: int
+    group: int
+    model: bytes
+
+
+def load_releases():
+    modules = []
+    for name, digest, payload in RELEASES:
+        source = zlib.decompress(base64.b64decode(payload, validate=True))
+        if hashlib.sha256(source).hexdigest() != digest:
+            raise CheckError('Damaged bench helper source: ' + name)
+        module = ModuleType(name)
+        module.__file__ = name
+        exec(compile(source, name, 'exec'), module.__dict__)
+        modules.append(module)
+    return modules
+
+
+def identity(drive):
+    try:
+        serial = int.from_bytes(drive.exchange(0x0C, (4,)), 'little')
+        if serial in (0, 0xFFFFFFFF):
+            raise CheckError('Invalid drive serial at node ' + str(drive.node))
+        address = drive.exchange(0x01, (2,), b'\x07', prefix=b'\x07')[1]
+        group = drive.exchange(0x01, (2,), b'\x08', prefix=b'\x08')[1]
+        model = drive.exchange(0x0B, (8,))[:4]
+    except (RuntimeError, OSError) as exc:
+        raise CheckError(f'Node {drive.node} identity check failed. {exc}') from None
+    return Identity(drive.node, serial, address, group, model)
+
+
+def print_identity(value):
+    label = LABELS[value.node]
+    print(f'Node {value.node} ({label} candidate) serial {value.serial}, '
+          f'configured ID {value.configured}, group {value.group}, model {value.model.hex()}.',
+          flush=True)
+
+
+def require_parked(drive):
+    bench = drive.bench
+    if drive.parameter(0x06, 15) != 1:
+        raise CheckError(f'Node {drive.node} internal brake control is disabled.')
+    pulses = drive.call(bench.stationary)
+    if drive.call(bench.output_state) != 0 or drive.parameter(0x10, 5) != 1:
+        raise CheckError(f'Node {drive.node} must be stopped with brake engaged and motor output off.')
+    return pulses
+
+
+def verify_other_addresses_silent(drives, source):
+    for node, drive in drives.items():
+        if node == source:
+            continue
+        try:
+            drive.exchange(0x0C, (4,))
+        except RuntimeError as error:
+            if str(error) != f'Drive {node}: No node {node} reply to command 0x0C':
+                raise
+        else:
+            raise CheckError(f'Node {node} replied. Disconnect every other drive before assigning an ID.')
+
+
+def assign_isolated(drives, source, target_node, expected_serial):
+    drive = drives[source]
+    value = identity(drive)
+    print_identity(value)
+    if value.serial != expected_serial or value.serial in KNOWN.values():
+        raise CheckError('Serial confirmation failed. Isolate the new drive and confirm its serial.')
+    if value.model != MODEL:
+        raise CheckError('The new drive model differs from the bench-qualified model bytes.')
+    if value.group in CANDIDATE_NODES:
+        raise CheckError(f'Group {value.group} overlaps a planned node address.')
+    if value.configured == target_node:
+        print(f'Node {target_node} is already configured. Power-cycle and probe {target_node}.', flush=True)
+        return
+    if value.configured != drive.node:
+        raise CheckError('Configured ID differs from the reply address. Power-cycle and probe first.')
+    verify_other_addresses_silent(drives, source)
+    require_parked(drive)
+    payload = bytes((7, target_node))
+    try:
+        drive.exchange(0x01, (2,), payload, prefix=payload)
+    except (RuntimeError, OSError) as exc:
+        raise CheckError(f'Node write acknowledgment uncertain. Power-cycle and probe {target_node} before retry. {exc}') from None
+    print(f'PASS. Drive {value.serial} acknowledged node {target_node}. '
+          f'Power-cycle the isolated drive, then probe {target_node}.', flush=True)
+
+
+def check_four(drives):
+    readings = []
+    for node in CANDIDATE_NODES:
+        value = identity(drives[node])
+        print_identity(value)
+        if value.configured != node:
+            raise CheckError(f'Node {node} reports a different configured ID. Power-cycle and check.')
+        if value.group in CANDIDATE_NODES:
+            raise CheckError(f'Node {node} group {value.group} overlaps a drive address.')
+        if value.model != MODEL:
+            raise CheckError(f'Node {node} model differs from the bench-qualified model bytes.')
+        if node in KNOWN and value.serial != KNOWN[node]:
+            raise CheckError(f'Node {node} expected serial {KNOWN[node]}, read {value.serial}.')
+        readings.append(value.serial)
+    if len(set(readings)) != len(CANDIDATE_NODES):
+        raise CheckError('The drives did not return four distinct serials.')
+
+
+def prepare_dock(drives, dock):
+    check_four(drives)
+    selected_nodes = NODES[dock]
+    selected = [drives[node] for node in selected_nodes]
+    idle = [drives[node] for node in CANDIDATE_NODES if node not in selected_nodes]
+    all_drives = selected + idle
+    initial = {drive.node: require_parked(drive) for drive in all_drives}
+    tolerances = {}
+    for drive in all_drives:
+        microsteps = drive.parameter(0x10, 0)
+        if microsteps not in MICROSTEPS:
+            raise CheckError(f'Node {drive.node} returned unsupported microsteps {microsteps}.')
+        tolerances[drive.node] = microsteps
+    return selected, idle, initial, tolerances
+
+
+def check_parked_shift(drives, initial, final, tolerances):
+    problems = []
+    for drive in drives:
+        node = drive.node
+        shift = final[node] - initial[node]
+        if abs(shift) > tolerances[node]:
+            problems.append(f'Node {node} changed final position by {shift} pulses '
+                            f'(limit ±{tolerances[node]}).')
+    if problems:
+        raise CheckError(' '.join(problems))
+
+
+@contextmanager
+def park_on_failure(paired, bench, bus, selected):
+    try:
+        yield
+    except (RuntimeError, OSError, ValueError, KeyboardInterrupt):
+        try:
+            paired.park_pair(bench, bus, selected, abort=True)
+        except (RuntimeError, OSError) as error:
+            print(f'Abort park unverified: {error}', file=sys.stderr, flush=True)
+        raise
+
+
+def trace_handoff(paired, bench, bus, drives, dock):
+    selected, idle, initial, tolerances = prepare_dock(drives, dock)
+    print(f'Dock {dock} brake handoff with no travel commanded.', flush=True)
+    enabled = {}
+    released = {}
+    with park_on_failure(paired, bench, bus, selected):
+        for drive in selected:
+            drive.call(bench.set_output, enabled=True)
+            if drive.parameter(0x10, 5) != 1:
+                raise CheckError(f'Node {drive.node} brake state changed while enabling motor output.')
+            enabled[drive.node] = drive.call(bench.stationary)
+        for drive in selected:
+            drive.call(bench.brake, engaged=False)
+            if drive.call(bench.output_state) != 1:
+                raise CheckError(f'Node {drive.node} motor output turned off during brake release.')
+            released[drive.node] = drive.call(bench.stationary)
+        paired.park_pair(bench, bus, selected)
+    final = {drive.node: require_parked(drive) for drive in selected + idle}
+    for drive in selected:
+        node = drive.node
+        print(f'Node {node} pulses: parked before {initial[node]}, enabled with brake engaged {enabled[node]}, '
+              f'brake released {released[node]}, parked after {final[node]}.', flush=True)
+        print(f'  Output enable {enabled[node] - initial[node]:+d}, '
+              f'brake release {released[node] - enabled[node]:+d}, '
+              f'park/disable {final[node] - released[node]:+d}.', flush=True)
+    for drive in idle:
+        node = drive.node
+        print(f'Idle node {node} pulses: parked before {initial[node]}, parked after {final[node]}.', flush=True)
+    check_parked_shift(selected + idle, initial, final, tolerances)
+    print(f'PASS. Dock {dock} handoff complete. All four drives verified parked.', flush=True)
+
+
+def run_pair(paired, bench, bus, drives, dock, down_cw, profile):
+    selected, idle, initial, tolerances = prepare_dock(drives, dock)
+    all_drives = selected + idle
+
+    # The short profile turns an unloaded motor one eighth of a revolution.
+    if profile == 'short':
+        bench.TRAVEL_MM, bench.SPEED_MM_S, bench.ACCEL_MM_S2 = 7.5, 6, 120
+        bench.MOVE_TIMEOUT_S = 4.0
+    print(f'Dock {dock} on nodes {NODES[dock]}. {bench.TRAVEL_MM} mm equivalent each way, '
+          f'{bench.SPEED_MM_S} mm/s, {bench.ACCEL_MM_S2} mm/s².', flush=True)
+    for drive in selected:
+        paired.read_profile(drive, down_cw)
+    with park_on_failure(paired, bench, bus, selected):
+        paired.enable_and_release(selected)
+        _, reached_down = paired.run_leg(bench, bus, selected, down=True)
+        paired.hold_at_down(bench, selected, reached_down)
+        paired.run_leg(bench, bus, selected, down=False)
+        before_park = {drive.node: drive.call(bench.stationary) for drive in selected}
+        paired.park_pair(bench, bus, selected)
+    final = {drive.node: require_parked(drive) for drive in all_drives}
+    for drive in selected:
+        node = drive.node
+        print(f'Node {node} pulses: parked before {initial[node]}, released UP {drive.up}, '
+              f'powered UP before parking {before_park[node]}, parked after {final[node]}.', flush=True)
+        print(f'  Enable/release {drive.up - initial[node]:+d}, '
+              f'move/hold {before_park[node] - drive.up:+d}, '
+              f'park/disable {final[node] - before_park[node]:+d}.', flush=True)
+    for drive in idle:
+        node = drive.node
+        print(f'Idle node {node} pulses: parked before {initial[node]}, parked after {final[node]}.', flush=True)
+    check_parked_shift(all_drives, initial, final, tolerances)
+    print(f'PASS. Dock {dock} completed DOWN / dwell / UP. All four drives verified parked. '
+          'The idle pair held its bench position within one full step.', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest='action', required=True)
+    probe = actions.add_parser('probe', help='Read identity from a single known or isolated node')
+    probe.add_argument('node', type=int, choices=CANDIDATE_NODES)
+    assign = actions.add_parser('assign-isolated', help='Assign an isolated new drive after verifying its serial')
+    assign.add_argument('target', type=int, choices=NODES[2])
+    assign.add_argument('--serial', required=True, type=int)
+    assign.add_argument('--from-node', choices=CANDIDATE_NODES, type=int, default=5)
+    actions.add_parser('check', help='Read all four identities and verify they can share the bus')
+    handoff = actions.add_parser('handoff', help='Trace output enable and brake release without staging travel')
+    handoff.add_argument('dock', type=int, choices=tuple(NODES))
+    handoff.add_argument('--unloaded', action='store_true', required=True,
+                         help='Confirm all motors are secured with shafts free and disconnected from the actuators')
+    run = actions.add_parser('run', help='Move one pair, with both pairs connected and unloaded')
+    run.add_argument('dock', type=int, choices=tuple(NODES))
+    run.add_argument('--down-cw', type=int, choices=CANDIDATE_NODES, required=True,
+                     help='Node that turns clockwise for DOWN, viewed from the shaft end')
+    run.add_argument('--profile', choices=('short', 'swap'), default='short')
+    run.add_argument('--unloaded', action='store_true', required=True,
+                     help='Confirm all motors are secured with shafts free and disconnected from the actuators')
+    args = parser.parse_args()
+    if args.action == 'run' and args.down_cw not in NODES[args.dock]:
+        parser.error('--down-cw must be a node in the selected dock')
+
+    bench, setup, paired = load_releases()
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, bench.interrupted)
+    with open(LOCK, 'a') as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise CheckError('A CAN bench operation is already running.') from None
+        iface = bench.ucan_interface()
+        print(f'UCAN {iface} at {bench.CAN_BITRATE} bit/s.', flush=True)
+        with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
+            bus.bind((iface,))
+            drives = {node: paired.Drive(setup, bench, bus, node) for node in CANDIDATE_NODES}
+            if args.action == 'probe':
+                print_identity(identity(drives[args.node]))
+            elif args.action == 'assign-isolated':
+                assign_isolated(drives, args.from_node, args.target, args.serial)
+            elif args.action == 'check':
+                check_four(drives)
+                print('PASS. Four distinct UIROBOT drives replied on the same UCAN.', flush=True)
+            elif args.action == 'handoff':
+                trace_handoff(paired, bench, bus, drives, args.dock)
+            else:
+                run_pair(paired, bench, bus, drives, args.dock, args.down_cw, args.profile)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        raise SystemExit(f'FAIL. {str(exc) or "Interrupted"}') from None

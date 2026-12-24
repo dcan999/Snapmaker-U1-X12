@@ -1,0 +1,11 @@
+# Include this fragment explicitly after verifying the assembled DPM on the bench.
+[u1x12_dpm]
+enabled: True
+# Use the XIAO carrying the shared DPM bus. Default "ahub" is the Dock 2 AHUB.
+mcu: AHub2
+# GPIO4 (D9) SDA, GPIO3 (D10) SCL, software I2C nominally 100 kHz.
+# The default assembly mapping below is CH1 -> Dock 2 and CH2 -> Dock 3.
+address1: 77
+address2: 71
+shunt1_microohms: 500
+shunt2_microohms: 500

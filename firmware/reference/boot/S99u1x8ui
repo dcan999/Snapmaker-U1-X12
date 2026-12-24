@@ -1,0 +1,9 @@
+#!/bin/sh
+# U1X8 display switcher v0.2.0; stock startup scripts are unchanged.
+case "$1" in
+  start) /usr/bin/python3 /userdata/u1x8-kiosk-v0.1.0/u1x8_switch.py start --boot ;;
+  stop) /usr/bin/python3 /userdata/u1x8-kiosk-v0.1.0/u1x8_switch.py stop ;;
+  restart) /usr/bin/python3 /userdata/u1x8-kiosk-v0.1.0/u1x8_switch.py stop && /usr/bin/python3 /userdata/u1x8-kiosk-v0.1.0/u1x8_switch.py start ;;
+  status) /usr/bin/python3 /userdata/u1x8-kiosk-v0.1.0/u1x8_switch.py status ;;
+  *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

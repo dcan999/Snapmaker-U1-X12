@@ -1,0 +1,1975 @@
+"""Finite CAN commissioning moves for the two U1-X12 docks."""
+import copy
+import ctypes
+import errno
+import fcntl
+import json
+import math
+import os
+import select
+import socket
+import struct
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from uirobot_four_drive import LABELS, LOCK, MODEL, NODES, identity, load_releases
+
+SERIALS = {5: @@drive_5@@, 6: @@drive_6@@, 7: @@drive_7@@, 8: @@drive_8@@}
+MM_PER_REV = 60.0
+DOCK_BRAKE_SETTLE_S = 0.100
+DOCK_TRAVEL_MM = 400.0
+DOCK_BED_Z = 7.0
+MAX_SPAN = 400.10
+ENDPOINT_SKEW_MM = .30
+PAIR_DELTA = 2.0
+POLL_S = .020
+FEEDBACK_TIMEOUT = .025
+PAIR_SAMPLE_GAP_S = .015
+# Bound all four reads to the previous accepted poll budget.
+PAIR_POLL_LIMIT_S = FEEDBACK_TIMEOUT + 2 * PAIR_SAMPLE_GAP_S
+PHONE_HOME_S = 1.5
+STALL = 0x08
+LOCKDOWN = 0x20
+OTHER_FAULTS = 0xA0
+LEVEL_TRAVEL = (.25, .5, .75, 1., 1.25, 1.5, 2., 3.)
+LEVEL_SPEED = (.5, 1., 2., 3., 5.)
+LEVEL_ACCEL = (5., 10., 20., 50., 120.)
+LEVEL_ERROR = (10, 12, 14, 16, 20, 24, 32, 40, 50)
+LEVEL_SETTINGS_ACTIONS = ('seek', 'check_seek')
+LEVEL_STANDSTILL_S = .20
+SEEK_READBACK_RETRY_S = .20
+SEEK_PARAMETERS = {'MT[1]': 0x10, 'QE[1]': 0x3D}
+JOG_TRAVEL = (.1, .25, .5, 1., 2., 5., 10., 25., 50., 100.)
+CARRIAGE_ACTIONS = {'release_xy': 'UX_UI_RELEASE_XY',
+                    'home_xy': 'UX_UI_HOME_XY_ONLY FRONT_CLEAR=1'}
+PARKED_ACTIONS = ('probe', 'inspect_level', 'clear_stall', *CARRIAGE_ACTIONS)
+MOVE_ACTIONS = ('jog_up', 'jog_down', 'go_up', 'go_down', 'seek', 'backoff')
+PRINTER_QUERY = (
+    '/printer/objects/query?webhooks=state&print_stats=state&pause_resume=is_paused'
+    '&virtual_sdcard=is_active&idle_timeout=state&u1x12_dock_motion=armed,busy'
+    '&u1x8_adock_preview=armed,simulated_tool'
+)
+
+
+class DockError(RuntimeError):
+    def __init__(self, detail, status=409):
+        super().__init__(detail)
+        self.status = status
+
+
+class PositionFeedbackFault(DockError):
+    """Position feedback timing stopped a paired lift."""
+
+
+class QueuedPositionTimeout(PositionFeedbackFault):
+    """A current position reply reached the kernel before the host deadline."""
+
+    def __init__(self, detail, *, complete_pair):
+        super().__init__(detail)
+        self.complete_pair = complete_pair
+        self.retry_from = None
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def require_idle(*, manual_down=False):
+    query = PRINTER_QUERY + (Z_FIELDS if manual_down else '')
+    with build_opener(ProxyHandler({}), NoRedirect()).open(
+            'http://127.0.0.1:7125' + query, timeout=.65) as response:
+        status = json.load(response)['result']['status']
+    check_printer_idle(status)
+    if manual_down:
+        require_z(status)
+
+
+Z_FIELDS = ('&toolhead=position,homed_axes,axis_maximum,axis_minimum'
+            '&stepper_enable=steppers&u1x12_dock2_test=dock_z_guard,armed,manual_state')
+DESCENTS = ('go_down', 'jog_down', 'backoff', 'home_level')
+
+
+def require_z(status, *, staging=False):
+    head = status.get('toolhead') or {}
+    guard = status.get('u1x12_dock2_test') or {}
+    if (guard.get('dock_z_guard') != 'z7.1' or guard.get('armed') is not False
+            or guard.get('manual_state') != 'idle'):
+        raise DockError('Dock Z7 guard unavailable or busy. Inspect Klipper.')
+    axes = head.get('homed_axes')
+    if (axes not in ('z','xz','yz','xyz')
+            or status.get('stepper_enable', {}).get('steppers', {}).get('stepper_z') is not True):
+        raise DockError('Home Z before dock DOWN. Bed position is unverified.')
+    try:
+        z, lo, hi = [head[k][2] for k in ('position','axis_minimum','axis_maximum')]
+    except (IndexError, KeyError, TypeError):
+        raise DockError('Missing bed position or limits.')
+    if (not all(type(x) in (int,float) and math.isfinite(x) for x in (z,lo,hi))
+            or not lo <= z <= hi or not lo <= DOCK_BED_Z <= hi):
+        raise DockError('Invalid bed position or limits.')
+    if not staging and z < DOCK_BED_Z:
+        raise DockError('Bed below machine Z7 clearance. Dock DOWN blocked.')
+    return z
+
+
+def stage_manual_descent(dock):
+    base = 'http://127.0.0.1:7125'
+    op = build_opener(ProxyHandler({}), NoRedirect())
+    def snapshot():
+        with op.open(base + PRINTER_QUERY + Z_FIELDS, timeout=.65) as r:
+            return json.load(r)['result']['status']
+    dock.check()
+    status = snapshot()
+    check_printer_idle(status)
+    z = require_z(status, staging=True)
+    if z < DOCK_BED_Z:
+        with dock.lock:
+            dock.pending['stage'] = 'Lowering bed to machine Z7'
+        dock.check()
+        req = Request(base+'/printer/gcode/script',
+                      data=json.dumps({'script':'UX_DOCK_BED_CLEAR'}).encode(),
+                      headers={'Content-Type':'application/json'})
+        with op.open(req, timeout=8) as r:
+            if json.load(r).get('result') != 'ok':
+                raise DockError('Bed staging not acknowledged. Dock stopped.')
+    until = time.monotonic()+4
+    while True:
+        dock.check()
+        status = snapshot()
+        require_z(status)
+        if status['idle_timeout']['state'] != 'Printing':
+            check_printer_idle(status)
+            dock.check()
+            return
+        if time.monotonic() >= until:
+            raise DockError('Bed motion did not settle. Dock stopped.')
+        time.sleep(.1)
+
+
+def check_printer_idle(status, *, xy_interlocked=False):
+    idle_states = ('Ready', 'Idle', 'Printing') if xy_interlocked else ('Ready', 'Idle')
+    native = status.get('u1x12_dock_motion', {})
+    preview = status.get('u1x8_adock_preview', {})
+    if (status['webhooks']['state'] != 'ready'
+            or status['print_stats']['state'] not in ('standby', 'complete', 'cancelled', 'error')
+            or status['pause_resume']['is_paused'] is not False
+            or status['virtual_sdcard']['is_active'] is not False
+            or status['idle_timeout']['state'] not in idle_states
+            or native.get('busy') is not False or native.get('armed') is not False
+            or preview.get('armed') is True or preview.get('simulated_tool') is not None):
+        raise DockError('Printer must be ready and idle with the PITB and AUX benches disarmed.')
+
+
+def valid_id(value):
+    return (isinstance(value, str) and len(value) == 32
+            and all(c in '0123456789abcdef' for c in value))
+
+
+def bounded(value, low, high):
+    return type(value) in (int, float) and low <= value <= high
+
+
+def validate(command):
+    action = command.get('action')
+    keys = {'action', 'id', 'client'}
+    if not valid_id(command.get('id')) or not valid_id(command.get('client')):
+        raise DockError('Invalid request ID.', 400)
+    if action == 'stop':
+        if set(command) != keys:
+            raise DockError('Invalid stop request.', 400)
+        return
+    if action not in PARKED_ACTIONS + MOVE_ACTIONS + ('check_seek', 'home_level'):
+        raise DockError('Unknown dock action.', 400)
+    keys |= {'dock', 'side', 'down_cw'}
+    dock = command.get('dock')
+    side = command.get('side')
+    if (type(dock) is not int or dock not in NODES or side not in ('left', 'right', 'both')
+            or command.get('down_cw') not in ('left', 'right')):
+        raise DockError('Select a dock and its motor directions.', 400)
+    if command['down_cw'] != 'left':
+        raise DockError(f'Dock {dock} uses fixed DOWN Left CW.', 400)
+    if action == 'home_level':
+        if side != 'both' or command.get('clear') is not True:
+            raise DockError(f'Confirm the clear, supported path for Dock {dock} before Home/Level.', 400)
+        if dock not in HOME_PICKUP_MM:
+            raise DockError('Measure Dock 3 from HOME to DOWN pickup and save that distance before Home/Level.', 400)
+        if set(command) != keys | {'clear'}:
+            raise DockError('Unexpected Home/Level fields.', 400)
+        return
+    if action in CARRIAGE_ACTIONS and side != 'both':
+        raise DockError('Use the paired dock carriage controls.', 400)
+    if action == 'home_xy':
+        keys.add('clear')
+        if command.get('clear') is not True:
+            raise DockError('Confirm the clear front homing path.', 400)
+    if action in ('go_up', 'go_down') and side != 'both':
+        raise DockError('Saved endpoints use both sides.', 400)
+    if action in MOVE_ACTIONS:
+        keys |= {'clear', 'speed', 'accel'}
+        if command.get('clear') is not True:
+            raise DockError('Confirm the test path and carriage support.', 400)
+        speed, accel = command.get('speed'), command.get('accel')
+        if (action in ('seek', 'backoff') and
+                (not bounded(speed, LEVEL_SPEED[0], LEVEL_SPEED[-1]) or speed not in LEVEL_SPEED
+                 or not bounded(accel, LEVEL_ACCEL[0], LEVEL_ACCEL[-1]) or accel not in LEVEL_ACCEL)):
+            raise DockError('Select a Dock Level speed and ramp preset.', 400)
+        if not bounded(speed, .5, 800) or not bounded(accel, 5, 3200):
+            raise DockError('Speed or acceleration outside the test range.', 400)
+        if action not in ('go_up', 'go_down'):
+            keys.add('travel')
+            presets = LEVEL_TRAVEL if action in ('seek', 'backoff') else JOG_TRAVEL
+            travel = command.get('travel')
+            if not bounded(travel, presets[0], presets[-1]) or travel not in presets:
+                raise DockError('Select a travel preset.', 400)
+        if side != 'both':
+            keys.add('separate')
+            if command.get('separate') is not True:
+                raise DockError('Confirm the two carriages are uncoupled.', 400)
+            if action in ('jog_up', 'jog_down') and (speed > 5 or accel > 120):
+                raise DockError('Single-side jog: at most 5 mm/s and 120 mm/s².', 400)
+    if action == 'check_seek':
+        keys.add('clear')
+        if command.get('clear') is not True:
+            raise DockError('Confirm carriage support before checking seek settings.', 400)
+    if action in LEVEL_SETTINGS_ACTIONS:
+        keys.add('stall_pulses')
+        p = command.get('stall_pulses')
+        if type(p) is not int or p not in LEVEL_ERROR:
+            raise DockError('Select a temporary drive following-error limit.', 400)
+        if 'seek_current' in command:
+            keys.add('seek_current')
+            current = command['seek_current']
+            if type(current) is not int or (current != 0 and not 5 <= current <= 80):
+                raise DockError('Select a seek current of 0.5 A or higher, or Drive.', 400)
+    if set(command) != keys:
+        raise DockError('Unexpected dock action fields.', 400)
+
+
+@contextmanager
+def bus_session(bench):
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DockError('A CAN diagnostics or bench operation owns the adapter.') from None
+        iface = bench.ucan_interface()
+        with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
+            bus.bind((iface,))
+            yield iface, bus
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def stall_events(bench, iface, drives, *, level_pair=False):
+    keys = {d.reply_base | 0x5A: d.node for d in drives}
+    with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as reader:
+        reader.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, b''.join(
+            struct.pack('=II', key, bench.REPLY_MASK) for key in keys))
+        reader.bind((iface,))
+        reader.setblocking(False)
+
+        def read_stalls():
+            stalls = set()
+            while True:
+                try:
+                    raw = reader.recv(bench.FRAME.size)
+                except BlockingIOError:
+                    return stalls
+                can_id, size, content = bench.FRAME.unpack(raw)
+                node = keys.get(can_id & bench.REPLY_MASK)
+                if node is None or size != 5 or content[0] != 0:
+                    continue
+                if content[1] == 0x1D:
+                    stalls.add(node)
+                elif level_pair:
+                    raise DockError(f'{LABELS[node]} reported CAN alarm 0x{content[1]:02X} during leveling.')
+
+        yield read_stalls
+
+
+def profile(drive, down_cw, is_level, allow_latched_fault, *, powered=False):
+    bench = drive.bench
+    answer = identity(drive)
+    if (answer.serial, answer.configured, answer.group, answer.model) != (
+            SERIALS[drive.node], drive.node, 0, MODEL):
+        raise DockError(f'{LABELS[drive.node]} identity mismatch. Read serial {answer.serial}.')
+    if drive.parameter(0x06, 15) != 1 or drive.parameter(0x06, 6) != 1:
+        raise DockError(f'{LABELS[drive.node]} needs closed loop and internal brake control.')
+    positive = drive.parameter(0x06, 1)
+    drive.rate_mode = drive.parameter(0x06, 4)
+    drive.tolerance = drive.parameter(0x10, 0)
+    if (positive not in (0, 1) or drive.rate_mode not in (0, 1)
+            or drive.tolerance not in (1, 2, 4, 8, 16, 32, 64, 128)):
+        raise DockError(f'{LABELS[drive.node]} has unexpected motor settings.')
+    drive.ppm = 200 * drive.tolerance / MM_PER_REV
+    drive.down_sign = 1 if positive == (0 if down_cw else 1) else -1
+    drive.flags, speed, drive.before = drive.call(bench.motion_sample)
+    if not drive.flags & bench.STOPPED or speed != 0:
+        raise DockError(f'{LABELS[drive.node]} standstill unverified. Flags 0x{drive.flags:02X}, speed {speed} pulses/s.')
+    if not allow_latched_fault and drive.flags & bench.STATUS_FAULTS:
+        raise DockError(f'{LABELS[drive.node]} stopped with fault 0x{drive.flags:02X}. Use Check drives on the dock screen.')
+    if drive.call(bench.output_state) != int(powered) or drive.parameter(0x10, 5) != int(not powered):
+        expected = 'in powered hold with its brake released' if powered else 'parked with its brake engaged'
+        raise DockError(f'{LABELS[drive.node]} must start {expected}.')
+    drive.prior_qe = drive.parameter(0x3D, 1) if is_level else None
+
+
+def set_seek_parameter(drive, name, value):
+    if drive.call(drive.bench.output_state) != 1:
+        raise DockError(f'Output is off. Temporary {name} write skipped.')
+    if drive.parameter(0x10, 5) != 1:
+        raise DockError(f'{LABELS[drive.node]} brake unverified during {name} setup.')
+    command = SEEK_PARAMETERS[name]
+    payload = struct.pack('<BH', 1, value)
+    response = drive.exchange(command, (3,), payload, prefix=payload[:1])
+    actual = drive.parameter(command, 1)
+    if name == 'MT[1]' or actual != value:
+        time.sleep(SEEK_READBACK_RETRY_S)
+        actual = drive.parameter(command, 1)
+    if actual != value:
+        acknowledged = int.from_bytes(response[1:], 'little')
+        if name == 'MT[1]':
+            raise DockError(f'{LABELS[drive.node]} requested {value / 10:.1f} A, read back {actual / 10:.1f} A '
+                            f'(write reply {acknowledged / 10:.1f} A).')
+        raise DockError(f'{LABELS[drive.node]} requested {value} error pulses, read back {actual} '
+                        f'(write reply {acknowledged}).')
+
+
+def brake_group(drives, engaged):
+    for drive in drives:
+        payload = struct.pack('<BH', 5, int(engaged))
+        drive.exchange(0x10, (3,), payload, prefix=payload)
+    time.sleep(DOCK_BRAKE_SETTLE_S)
+    for drive in drives:
+        if drive.parameter(0x10, 5) != int(engaged):
+            raise DockError(f'{LABELS[drive.node]} brake state unverified.')
+
+
+def prepare(drive, command, *, powered=False):
+    bench = drive.bench
+    if not powered:
+        drive.call(bench.set_output, enabled=True)
+    position = drive.call(bench.position_near, drive.before, drive.tolerance)
+    drive.speed = round(command['speed'] * drive.ppm)
+    accel = max(1, round(command['accel'] * drive.ppm))
+    ramp = accel if drive.rate_mode == 0 else max(1, round(1000 * command['speed'] / command['accel']))
+    # The drive's existing SD governs a controlled stop, as on the bench.
+    for cmd, value in ((0x1B, 0), (0x19, ramp), (0x1A, ramp)):
+        payload = struct.pack('<I', value)
+        drive.exchange(cmd, (4,), payload, prefix=payload)
+    return position
+
+
+class StopStatusReader:
+    """Read MS[0] after a stop with a prior MS[1] reply still queued."""
+
+    def __init__(self, bus, bench, reply_base):
+        self.bus = bus
+        self.bench = bench
+        self.position_reply = reply_base | 0x11
+
+    def __getattr__(self, name):
+        return getattr(self.bus, name)
+
+    def recv(self, size):
+        deadline = time.monotonic() + self.bus.gettimeout()
+        packet = self.bus.recv(size)
+        if len(packet) != self.bench.FRAME.size:
+            return packet
+        can_id, length, data = self.bench.FRAME.unpack(packet)
+        if ((can_id & self.bench.REPLY_MASK) != self.position_reply
+                or length != 8 or data[:1] != b'\x01'):
+            return packet
+        # The failed pair can leave one old position reply per drive.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.:
+            raise socket.timeout
+        self.bus.settimeout(remaining)
+        return self.bus.recv(size)
+
+
+def sample_after_stop(drive):
+    bench = drive.bench
+
+    def read(bus):
+        status = bench.exchange(StopStatusReader(bus, bench, drive.reply_base),
+                                0x11, (8,), b'\x00', prefix=b'\x00')
+        position = bench.exchange(bus, 0x11, (8,), b'\x01', prefix=b'\x01')
+        speed = int.from_bytes(position[1:4], 'little', signed=True)
+        pulses = int.from_bytes(position[4:8], 'little', signed=True)
+        return status[2], speed, pulses
+
+    return drive.call(read)
+
+
+def park_all(bench, bus, drives, originals, abort, *, require_all=False):
+    problems = []
+    final = {}
+    if abort:
+        bus.settimeout(min(.05, bench.CAN_TIMEOUT_S))
+        for drive in drives:
+            try:
+                bus.send(bench.FRAME.pack((drive.request_base & ~0x80) | 0x17, 0, b''))
+            except OSError as exc:
+                problems.append(f'{LABELS[drive.node]} stop request failed: {exc}')
+    stopped = []
+    deadline = time.monotonic() + 2.0
+    for drive in drives:
+        try:
+            while True:
+                flags, speed, _ = sample_after_stop(drive) if abort else drive.call(bench.motion_sample)
+                if flags & bench.STOPPED and speed == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise DockError('Standstill unverified.')
+                time.sleep(POLL_S)
+            stopped.append(drive)
+        except (RuntimeError, OSError) as exc:
+            problems.append(f'{LABELS[drive.node]} standstill unverified: {exc}')
+    # Engage all brakes that can be reached, even if one drive lost communication.
+    confirmed_brakes = []
+    commanded_brakes = []
+    for drive in stopped:
+        try:
+            payload = struct.pack('<BH', 5, 1)
+            drive.exchange(0x10, (3,), payload, prefix=payload)
+            commanded_brakes.append(drive)
+        except (RuntimeError, OSError) as exc:
+            problems.append(f'{LABELS[drive.node]} brake unverified: {exc}')
+    if commanded_brakes:
+        # Keep the recovery handoff on the verified bench timing.
+        time.sleep(bench.BRAKE_SETTLE_S if abort else DOCK_BRAKE_SETTLE_S)
+    for drive in commanded_brakes:
+        try:
+            if drive.parameter(0x10, 5) != 1:
+                raise DockError('Drive did not confirm brake engagement.')
+            confirmed_brakes.append(drive)
+        except (RuntimeError, OSError) as exc:
+            problems.append(f'{LABELS[drive.node]} brake unverified: {exc}')
+    if require_all and len(confirmed_brakes) != len(drives):
+        return final, problems
+    for drive in confirmed_brakes:
+        try:
+            for name, value in originals.get(drive.node, {}).items():
+                try:
+                    # Restore the working setpoint even if the prior write left the readback unchanged.
+                    if (drive.parameter(SEEK_PARAMETERS[name], 1) != value
+                            or (name == 'MT[1]' and drive.call(bench.output_state) == 1)):
+                        set_seek_parameter(drive, name, value)
+                except (RuntimeError, OSError) as exc:
+                    problems.append(f'{LABELS[drive.node]} restore {name} unverified: {exc}. Secure and power-cycle the drive.')
+            if drive.call(bench.output_state) != 0:
+                drive.call(bench.set_output, enabled=False)
+            if drive.parameter(0x10, 5) != 1 or drive.call(bench.output_state) != 0:
+                raise DockError('Parked state unverified.')
+            drive.flags, speed, position = drive.call(bench.motion_sample)
+            if not drive.flags & bench.STOPPED or speed != 0:
+                raise DockError(f'Standstill unverified. Flags 0x{drive.flags:02X}, speed {speed} pulses/s.')
+            final[drive.node] = position
+        except (RuntimeError, OSError) as exc:
+            problems.append(f'{LABELS[drive.node]} park unverified: {exc}')
+    return final, problems
+
+
+def check_dock_endpoint(dock, drives, positions, targets):
+    errors = []
+    for drive in drives:
+        pulses = positions[drive.node] - targets[drive.node]
+        error_mm = pulses * drive.down_sign / drive.ppm
+        if abs(pulses) > drive.tolerance:
+            raise DockError(f'{LABELS[drive.node]} is {error_mm:+.3f} mm from the taught endpoint.')
+        errors.append(error_mm)
+    skew_mm = abs(errors[0] - errors[1])
+    if skew_mm > ENDPOINT_SKEW_MM + 1e-6:
+        raise DockError(f'Dock {dock} endpoint skew {skew_mm:.3f} mm exceeds 0.30 mm.')
+    return round(skew_mm, 3)
+
+
+def valid_continuation(action, drives, positions, targets):
+    direction = 1 if action == 'go_down' else -1
+    remaining = [(targets[d.node] - positions[d.node]) * d.down_sign * direction / d.ppm for d in drives]
+    return (all(distance > drive.tolerance / drive.ppm for distance, drive in zip(remaining, drives))
+            and abs(remaining[0] - remaining[1]) <= ENDPOINT_SKEW_MM + 1e-6)
+
+
+def continuation_endpoint(dock, action, drives, positions, targets):
+    try:
+        return check_dock_endpoint(dock, drives, positions, targets)
+    except DockError:
+        if not valid_continuation(action, drives, positions, targets):
+            raise DockError(f'Dock {dock} is outside the aligned path for {action[3:].upper()} recovery.') from None
+    return None
+
+
+def read_parked_pair(dock, bus, bank, refs):
+    drives, positions = [], {}
+    for node, side in zip(NODES[bank], ('left', 'right')):
+        drive = dock.paired.Drive(dock.setup, dock.bench, bus, node)
+        drive.side = side
+        profile(drive, side == 'left', False, False)
+        ref = refs[side]
+        if (not dock.reference_store.matches(drive)
+                or drive.down_sign != ref['sign'] or drive.ppm != ref['ppm']):
+            raise DockError(f'Dock {bank} {side} encoder reference changed.')
+        drives.append(drive)
+        positions[node] = drive.before
+    return drives, positions
+
+
+def verify_paused_lift(dock, bus, bank, action, stopped_positions):
+    """Read both braked racks and prove the interrupted lift can hand off."""
+    with dock.lock:
+        refs = copy.deepcopy(dock.refs)
+    for rack in NODES:
+        rack_refs = refs.get(rack, {})
+        if any(rack_refs.get(side, {}).get('down') is None for side in ('left', 'right')):
+            raise DockError(f'Dock {rack} lost its taught reference during the pause.')
+        drives, positions = read_parked_pair(dock, bus, rack, rack_refs)
+        if any(dock.settings_need_restore(drive) for drive in drives):
+            raise DockError(f'Dock {rack} drive settings need recovery before calibration can continue.')
+        endpoint = action[3:] if rack == bank else 'up'
+        targets = {drive.node: rack_refs[drive.side][endpoint] for drive in drives}
+        if rack == bank:
+            check_dock_endpoint(rack, drives, positions, stopped_positions)
+            for drive in drives:
+                checked_taught_range(drive, rack_refs[drive.side], positions[drive.node])
+            continuation_endpoint(rack, action, drives, positions, targets)
+        else:
+            check_dock_endpoint(rack, drives, positions, targets)
+
+
+def verify_docks_up(dock):
+    """Read both parked pairs before allowing the bed above dock clearance."""
+    with dock.lock:
+        refs = copy.deepcopy(dock.refs)
+    if any(set(refs.get(bank, ())) != {'left', 'right'} for bank in NODES):
+        raise DockError('Verify both docks at UP PARK before raising the bed past Z6.')
+    with bus_session(dock.bench) as (_, bus):
+        for bank in NODES:
+            drives, positions = read_parked_pair(dock, bus, bank, refs[bank])
+            targets = {drive.node: refs[bank][drive.side]['up'] for drive in drives}
+            check_dock_endpoint(bank, drives, positions, targets)
+
+
+def checked_taught_range(drive, ref, position):
+    low, high = sorted((ref['up'], ref['down']))
+    if not low - drive.tolerance <= position <= high + drive.tolerance:
+        raise DockError(f'{drive.side.title()} is outside its taught range. '
+                        f'Position {position}, taught {low} to {high}, tolerance {drive.tolerance} pulses.')
+    return low, high
+
+
+def targets_for(drives, command, refs):
+    action = command['action']
+    targets = {}
+    starts = []
+    for drive in drives:
+        side = drive.side
+        if action.startswith('go_'):
+            ref = refs[side]
+            low, high = checked_taught_range(drive, ref, drive.before)
+            target = ref[action[3:]]
+            # Validate the taught span. A parked origin may be one full step past it.
+            checked_travel = (high - low) / drive.ppm
+        else:
+            sign = -1 if action in ('seek', 'jog_up') else 1
+            target = drive.before + sign * drive.down_sign * round(command['travel'] * drive.ppm)
+            checked_travel = abs(target - drive.before) / drive.ppm
+        if not -(1 << 31) <= target < (1 << 31):
+            raise DockError(f'{side.title()} target exceeds the drive position range.')
+        if checked_travel > MAX_SPAN:
+            raise DockError(f'{side.title()} travel {checked_travel:.3f} mm exceeds the commissioning limit.')
+        targets[drive.node] = target
+        starts.append((target - drive.before) * drive.down_sign / drive.ppm)
+    if len(starts) == 2 and abs(starts[0] - starts[1]) > 1.0:
+        raise DockError('The sides disagree by over 1 mm of travel. Check the taught positions.')
+    return targets
+
+
+class _CANIOVector(ctypes.Structure):
+    _fields_ = [('base', ctypes.c_void_p), ('length', ctypes.c_size_t)]
+
+
+class _CANMessage(ctypes.Structure):
+    _fields_ = [
+        ('name', ctypes.c_void_p),
+        ('name_length', ctypes.c_uint),
+        ('vectors', ctypes.POINTER(_CANIOVector)),
+        ('vector_count', ctypes.c_size_t),
+        ('control', ctypes.c_void_p),
+        ('control_length', ctypes.c_size_t),
+        ('flags', ctypes.c_int),
+    ]
+
+
+class _CANMultiMessage(ctypes.Structure):
+    _fields_ = [('header', _CANMessage), ('length', ctypes.c_uint)]
+
+
+_can_sendmmsg = ctypes.CDLL(None, use_errno=True).sendmmsg
+_can_sendmmsg.argtypes = (
+    ctypes.c_int, ctypes.POINTER(_CANMultiMessage), ctypes.c_uint, ctypes.c_int,
+)
+_can_sendmmsg.restype = ctypes.c_int
+
+
+def send_position_pair(bus, frames, deadline):
+    left, right = frames
+    buffers = [ctypes.create_string_buffer(frame, len(frame)) for frame in (left, right)]
+    vectors = (_CANIOVector * 2)()
+    messages = (_CANMultiMessage * 2)()
+    for index, buffer in enumerate(buffers):
+        vectors[index] = _CANIOVector(ctypes.addressof(buffer), len(buffer))
+        messages[index].header.vectors = ctypes.pointer(vectors[index])
+        messages[index].header.vector_count = 1
+
+    while True:
+        started = time.monotonic()
+        if started >= deadline:
+            raise socket.timeout
+        started_ns = time.time_ns()
+        count = _can_sendmmsg(bus.fileno(), messages, len(messages), socket.MSG_DONTWAIT)
+        completed = time.monotonic()
+        if count >= 0:
+            break
+        error = ctypes.get_errno()
+        if error == errno.EINTR:
+            continue
+        if error in (errno.EAGAIN, errno.EWOULDBLOCK):
+            remaining = deadline - completed
+            if remaining > 0 and select.select([], [bus], [], remaining)[1]:
+                continue
+            raise socket.timeout
+        raise DockError(f'CAN position query submission failed. {os.strerror(error)}')
+    if count != len(messages) or any(msg.length != len(buf) for msg, buf in zip(messages, buffers)):
+        raise DockError(f'CAN submitted an incomplete pair of position requests ({count}/2 frames).')
+    return started, started_ns, completed
+
+
+class KernelPositionReader:
+    """Use recvmsg for position replies while keeping the existing CAN exchange."""
+
+    def __init__(self, bus):
+        self.bus = bus
+        self.arrival_ns = None
+        try:
+            bus.setsockopt(socket.SOL_SOCKET, 64, 1)  # SO_TIMESTAMPNS_NEW
+            self.option, self.timespec = 64, struct.Struct('=qq')
+        except OSError as exc:
+            if exc.errno not in (errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP):
+                raise
+            bus.setsockopt(socket.SOL_SOCKET, 35, 1)  # SO_TIMESTAMPNS_OLD
+            self.option, self.timespec = 35, struct.Struct('@ll')
+        self.control_size = socket.CMSG_SPACE(self.timespec.size)
+
+    def __getattr__(self, name):
+        return getattr(self.bus, name)
+
+    def recv(self, size):
+        packet, control, flags, _ = self.bus.recvmsg(size, self.control_size)
+        self.arrival_ns = None
+        if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+            raise DockError('Truncated CAN position reply or kernel timestamp.')
+        for level, kind, value in control:
+            if level == socket.SOL_SOCKET and kind == self.option:
+                seconds, nanoseconds = self.timespec.unpack(value)
+                self.arrival_ns = seconds * 1_000_000_000 + nanoseconds
+                break
+        return packet
+
+
+def read_paired_positions(bench, reader, drives, poll_started, feedback=None):
+    command = 0x11  # MS[1]: current speed and absolute position.
+    pending = {drive.reply_base | command: drive for drive in drives}
+    errors = {drive.reply_base | bench.DRIVE_ERROR: drive for drive in drives}
+    filters = b''.join(struct.pack('=II', key, bench.REPLY_MASK) for key in (*pending, *errors))
+    reader.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
+    deadline = min(time.monotonic() + FEEDBACK_TIMEOUT, poll_started + PAIR_POLL_LIMIT_S)
+    requests = {}
+    positions = {}
+    previous_arrival_ns = None
+    queued_replies = 0
+
+    def receive_position():
+        remaining = deadline - time.monotonic()
+        if remaining > 0.:
+            reader.settimeout(remaining)
+            try:
+                return reader.recv(bench.FRAME.size)
+            except socket.timeout:
+                pass
+        # Check what arrived in the kernel even if userspace ran late.
+        reader.settimeout(0.)
+        try:
+            return reader.recv(bench.FRAME.size)
+        except BlockingIOError:
+            raise socket.timeout from None
+
+    try:
+        # Submit both queries in one syscall to avoid a userspace pause
+        # between the left and right position requests.
+        frames = tuple(bench.FRAME.pack(drive.request_base | command, 1, b'\x01') for drive in drives)
+        started, started_ns, submitted = send_position_pair(reader, frames, deadline)
+        requests = dict.fromkeys((drive.node for drive in drives), (started, started_ns))
+        if feedback is not None:
+            feedback['position_request_mode'] = 'sendmmsg'
+            feedback['position_request_submit_ms'] = round(1000 * (submitted - started), 3)
+            feedback['position_kernel_rtt_ms'] = {}
+
+        while pending:
+            packet = receive_position()
+            received = time.monotonic()
+            if len(packet) != bench.FRAME.size:
+                raise DockError('Invalid CAN position frame size.')
+            can_id, size, data = bench.FRAME.unpack(packet)
+            key = can_id & bench.REPLY_MASK
+            if key in errors:
+                drive = errors[key]
+                raise DockError(f'{LABELS[drive.node]} rejected position read: {data[:size].hex()}')
+            drive = pending.get(key)
+            if drive is None:
+                continue
+            if size != 8 or data[:1] != b'\x01':
+                raise DockError(f'{LABELS[drive.node]} unexpected position reply: {data[:size].hex()}')
+            sent, sent_ns = requests[drive.node]
+            arrived_ns = reader.arrival_ns
+            now_ns = time.time_ns()
+            if arrived_ns is None or not sent_ns <= arrived_ns <= now_ns:
+                raise DockError(f'{LABELS[drive.node]} position reply has no current kernel timestamp.')
+            if previous_arrival_ns is not None and arrived_ns < previous_arrival_ns:
+                raise DockError('CAN position reply timestamps arrived out of order.')
+            age_s = (now_ns - arrived_ns) / 1e9
+            kernel_rtt = (arrived_ns - sent_ns) / 1e9
+            if feedback is not None:
+                feedback['position_kernel_rtt_ms'][drive.side] = round(kernel_rtt * 1000, 3)
+                if received > deadline:
+                    feedback['late_receive_ms'] = round(1000 * (received - deadline), 3)
+                    feedback['late_frame_delivery_ms'] = round(age_s * 1000, 3)
+                    feedback['late_position_reply'] = {'node': drive.node, 'side': drive.side,
+                                                       'kernel_rtt_ms': round(kernel_rtt * 1000, 3)}
+            if kernel_rtt > deadline - sent:
+                raise socket.timeout
+            if received > deadline and (age_s > FEEDBACK_TIMEOUT or received - poll_started > PAIR_POLL_LIMIT_S):
+                if previous_arrival_ns is None:
+                    queued_replies = 1
+                elif arrived_ns - previous_arrival_ns <= PAIR_SAMPLE_GAP_S * 1e9:
+                    queued_replies = 2
+                raise socket.timeout
+            previous_arrival_ns = arrived_ns
+            if age_s > FEEDBACK_TIMEOUT:
+                raise PositionFeedbackFault(f'{LABELS[drive.node]} position reply was queued for {age_s * 1000:.1f} ms.')
+            positions[drive.node] = (data, arrived_ns, age_s, received - sent)
+            del pending[key]
+    except socket.timeout:
+        if feedback is not None:
+            feedback['failed_position_poll'] = {
+                'poll_ms': round(1000 * (time.monotonic() - poll_started), 3),
+                'requested': list(requests), 'accepted': list(positions),
+                'missing': [d.node for d in pending.values()],
+            }
+        missing = ', '.join(LABELS[d.node] for d in pending.values())
+        message = f'Paired position feedback timed out waiting for {missing}.'
+        if queued_replies:
+            raise QueuedPositionTimeout(message, complete_pair=queued_replies == 2) from None
+        raise PositionFeedbackFault(message) from None
+    return positions
+
+
+def level_position(bench, drive, flags, speed, position, origin, target, reported, stops, now):
+    if not min(origin, target) - drive.tolerance <= position <= max(origin, target) + drive.tolerance:
+        raise DockError(f'{LABELS[drive.node]} exceeded its leveling travel.')
+    stationary = bool(flags & bench.STOPPED) and speed == 0
+    if drive.side in stops:
+        if not stationary or abs(position - stops[drive.side]) > drive.tolerance:
+            raise DockError(f'{LABELS[drive.node]} moved after its leveling stall.')
+    elif drive.node in reported:
+        if stationary:
+            stops[drive.side] = position
+        elif now - reported[drive.node] > LEVEL_STANDSTILL_S:
+            raise DockError(f'{LABELS[drive.node]} did not stop after its leveling stall.')
+
+
+def motion_feedback(bench, drives, targets, origins, started, command, check, alarms, publish, feedback, position_reader):
+    level_pair = command['action'] == 'seek' and len(drives) == 2
+    reported = {}
+    stalls_at = feedback.setdefault('stall_positions', {}) if level_pair else {}
+    distances = [abs(targets[d.node] - origins[d.node]) / d.ppm for d in drives]
+    ramp_time = 2 * command['speed'] / command['accel']
+    cruise_time = max(distances) / command['speed']
+    if command['action'] in ('go_up', 'go_down'):
+        # Full strokes can take minutes at a valid commissioning speed.
+        # Use the staged pulse rate too, in case it rounded below the preset.
+        programmed_time = max(abs(targets[d.node] - origins[d.node]) / d.speed for d in drives)
+        timeout = max(3., max(cruise_time, programmed_time) + ramp_time + 2.)
+    else:
+        timeout = min(max(3., cruise_time + ramp_time + 1.), 100.)
+    if command['action'] in ('jog_up', 'jog_down'):
+        travel_time = max(abs(targets[d.node] - origins[d.node]) / d.speed for d in drives)
+        timeout = max(timeout, travel_time + 2.)
+    deadline = started + timeout
+    peak = {d.node: 0 for d in drives}
+    max_delta = 0.
+    settled = 0
+    while True:
+        check()
+        stalls = alarms()
+        if stalls and not level_pair:
+            return detected_stall(command, stalls, started, max_delta)
+        poll_started = time.monotonic()
+        for node in stalls:
+            reported.setdefault(node, poll_started)
+        statuses = []
+        status_times = {}
+        for drive in drives:
+            sent = time.monotonic()
+            status = drive.exchange(0x11, (8,), b'\x00', prefix=b'\x00')
+            status_times[drive.side] = time.monotonic() - sent
+            flags = status[2]
+            if flags & STALL:
+                if not level_pair:
+                    return detected_stall(command, {drive.node}, started, max_delta)
+                reported.setdefault(drive.node, poll_started)
+            # A stall can set ERR as well. Lockdown and any separate alarm
+            # remain fatal even when the other side has already stalled.
+            faults = LOCKDOWN if level_pair and flags & STALL else OTHER_FAULTS
+            if flags & faults:
+                drive.motion_fault = True
+                raise DockError(f'{LABELS[drive.node]} fault 0x{flags:02X}.')
+            if not status[1] & 4:
+                drive.motion_fault = True
+                raise DockError(f'{LABELS[drive.node]} motor output dropped.')
+            statuses.append((drive, flags))
+
+        samples = []
+        position_times = {}
+        position_ages = {}
+        positions = (read_paired_positions(bench, position_reader, drives, poll_started, feedback)
+                     if position_reader is not None else None)
+        received = time.monotonic()
+        for drive, flags in statuses:
+            if positions is None:
+                data = drive.exchange(0x11, (8,), b'\x01', prefix=b'\x01')
+                arrived_ns = None
+            else:
+                data, arrived_ns, age_s, elapsed = positions[drive.node]
+                position_times[drive.side] = elapsed
+                position_ages[drive.side] = age_s
+            speed = int.from_bytes(data[1:4], 'little', signed=True)
+            position = int.from_bytes(data[4:8], 'little', signed=True)
+            peak[drive.node] = max(peak[drive.node], abs(speed))
+            samples.append((drive, flags, speed, position, arrived_ns))
+        if len(samples) == 2:
+            common_ns = min(samples[0][4], samples[1][4])
+            sample_gap = abs(samples[1][4] - samples[0][4]) / 1e9
+            poll_duration = received - poll_started
+            gap_ms = round(sample_gap * 1000, 3)
+            poll_ms = round(poll_duration * 1000, 3)
+            feedback['timestamp_source'] = 'kernel_receive'
+            feedback['position_query_mode'] = 'paired'
+            feedback['position_delivery_delay_ms'] = {side: round(age * 1000, 3)
+                                                      for side, age in position_ages.items()}
+            feedback['max_position_delivery_delay_ms'] = max(
+                feedback.get('max_position_delivery_delay_ms', 0),
+                *feedback['position_delivery_delay_ms'].values())
+            feedback['sample_gap_ms'] = gap_ms
+            feedback['poll_ms'] = poll_ms
+            feedback['max_sample_gap_ms'] = max(feedback.get('max_sample_gap_ms', 0), gap_ms)
+            feedback['max_poll_ms'] = max(feedback.get('max_poll_ms', 0), poll_ms)
+            feedback['status_rtt_ms'] = {side: round(value * 1000, 3)
+                                         for side, value in status_times.items()}
+            feedback['position_rtt_ms'] = {side: round(value * 1000, 3)
+                                           for side, value in position_times.items()}
+            if sample_gap > PAIR_SAMPLE_GAP_S:
+                raise PositionFeedbackFault(f'Pair feedback arrived too far apart. Sample gap {gap_ms:.3f} ms (limit 15 ms).')
+            if poll_duration > PAIR_POLL_LIMIT_S:
+                raise PositionFeedbackFault(f'Pair feedback polling took {poll_ms:.3f} ms (limit 55 ms).')
+            travel = [(p - origins[d.node] + v * ((common_ns - stamp_ns) / 1e9))
+                      * d.down_sign / d.ppm for d, _, v, p, stamp_ns in samples]
+            delta = abs(travel[0] - travel[1])
+            max_delta = max(max_delta, delta)
+            if delta > PAIR_DELTA:
+                feedback['trip'] = {'aligned_delta_mm': round(delta, 3),
+                                    'positions': {d.side: p for d, _, _, p, _ in samples},
+                                    'speeds_mm_s': {d.side: round(v * d.down_sign / d.ppm, 3)
+                                                    for d, _, v, _, _ in samples}}
+                raise DockError(f'Pair travel delta reached {delta:.2f} mm. Both sides stopping.')
+        if level_pair:
+            for drive, flags, speed, position, _ in samples:
+                level_position(bench, drive, flags, speed, position, origins[drive.node],
+                               targets[drive.node], reported, stalls_at, received)
+        publish({d.side: p for d, _, _, p, _ in samples})
+        stopped = all(flags & bench.STOPPED and speed == 0 for _, flags, speed, _, _ in samples)
+        # Give the drives time to leave the initial stop state after BG.
+        if stopped and time.monotonic() - started > .12:
+            in_target = all(d.side in stalls_at or
+                            abs(p - targets[d.node]) <= position_tolerance(d, origins, targets, command)
+                            for d, _, _, p, _ in samples)
+            if not in_target:
+                settled += 1
+                if settled == 4:
+                    raise DockError('Stopped short without a confirmed stall event.')
+            else:
+                outcome = 'travel limit reached' if command['action'] == 'seek' else 'in position'
+                result = {'outcome': outcome, 'motion_s': round(time.monotonic() - started, 3),
+                          'max_delta_mm': round(max_delta, 3),
+                          'peak_rpm': round(max(peak[d.node] / d.ppm for d in drives) * 60 / MM_PER_REV, 1)}
+                if level_pair:
+                    result['stall_positions'] = dict(stalls_at)
+                    result['outcome'] = ('Both stalls confirmed' if len(stalls_at) == 2 else
+                                         'Travel limit reached before both stalls')
+                return result
+        else:
+            settled = 0
+        if time.monotonic() > deadline:
+            raise DockError('Timed out before all selected drives reached the target.')
+        yield
+
+
+def wait_moves(bench, drives, targets, origins, started, command, check, alarms, publish, feedback, position_reader):
+    previous_timeout = bench.CAN_TIMEOUT_S
+    try:
+        bench.CAN_TIMEOUT_S = FEEDBACK_TIMEOUT
+        samples = motion_feedback(bench, drives, targets, origins, started, command,
+                                  check, alarms, publish, feedback, position_reader)
+        while True:
+            try:
+                next(samples)
+            except StopIteration as completed:
+                return completed.value
+            time.sleep(POLL_S)
+    finally:
+        bench.CAN_TIMEOUT_S = previous_timeout
+
+
+def position_tolerance(drive, origins, targets, command):
+    if command['action'].startswith('go_'):
+        return drive.tolerance
+    return min(drive.tolerance, max(2, abs(targets[drive.node] - origins[drive.node]) // 5))
+
+
+def detected_stall(command, nodes, started, delta):
+    if command['action'] != 'seek':
+        raise DockError('UIROBOT stall reported by ' + ', '.join(LABELS[node] for node in sorted(nodes)))
+    return {'outcome': 'drive stall reported', 'motion_s': round(time.monotonic() - started, 3),
+            'max_delta_mm': round(delta, 3)}
+
+
+DOCK3_CALIBRATION_FILE = 'dock3-home-calibration.json'
+
+
+def dock3_pickup_distance(value):
+    # UP PARK is one 400 mm stroke above pickup and must be in the short seek zone.
+    if type(value) not in (int, float) or not 400.3 <= value <= 415.0:
+        raise ValueError('Dock 3 HOME-to-DOWN must place UP PARK 0.3–15 mm below HOME (400.3–415.0 mm to DOWN).')
+    return float(value)
+
+
+def read_dock3_pickup(path):
+    try:
+        return dock3_pickup_distance(json.loads(path.read_text())['home_to_down_mm'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+HOME_SEEK_MM = 15.0
+HOME_BACKOFF_MM = 1.0
+HOME_SPEED = 5.0
+HOME_ACCEL = 120.0
+HOME_PULSES_PER_REV = 12800
+HOME_CURRENT_TENTHS = 16
+HOME_ERROR_PULSES = 50
+HOME_APPROACH_SPEED = 100.0
+
+HOME_PICKUP_MM = {2: 412.0}
+_dock3_pickup = read_dock3_pickup(Path(__file__).with_name(DOCK3_CALIBRATION_FILE))
+if _dock3_pickup is not None:
+    HOME_PICKUP_MM[3] = _dock3_pickup
+
+
+def home_level_dock(dock, iface, bus, command, result):
+    """Level against the upper stops, then commission the measured endpoints."""
+    dock_id = command['dock']
+    pickup_mm = HOME_PICKUP_MM[dock_id]
+    park_mm = pickup_mm - REFERENCE_STROKE_MM
+    seek_mm = max(HOME_SEEK_MM, park_mm + 3.0)
+    sides = ('left', 'right')
+    result.update(steps={}, home_to_down_mm=pickup_mm, home_to_park_mm=park_mm)
+
+    def step(name, action, **settings):
+        outcome = {}
+        result['steps'][name] = outcome
+        stage_command = dict(command, action=action, speed=HOME_SPEED,
+                             accel=HOME_ACCEL)
+        stage_command.update(settings)
+        dock.check()
+        require_idle()
+        with dock.lock:
+            dock.pending['stage'] = name
+        try:
+            dock.operate(iface, bus, stage_command, outcome)
+        finally:
+            result['parked'] = outcome.get('parked') is True
+        return outcome
+
+    def require_parked(outcome, outcomes, failure):
+        if outcome.get('parked') is not True or outcome.get('outcome') not in outcomes:
+            raise DockError(failure)
+
+    try:
+        step(f'Checking Dock {dock_id} drives', 'probe')
+        with dock.lock:
+            readings = copy.deepcopy(dock.readings[dock_id])
+            old_refs = copy.deepcopy(dock.refs[dock_id])
+        result['parked'] = True  # The paired probe verified standstill, brakes, and output off.
+
+        drives = [dock.paired.Drive(dock.setup, dock.bench, bus, node) for node in NODES[dock_id]]
+        expected_ppm = HOME_PULSES_PER_REV / MM_PER_REV
+        for side, drive in zip(sides, drives):
+            drive.side = side
+            reading = readings[side]
+            if reading['restore_pending']:
+                raise DockError(f'{LABELS[drive.node]} has unverified seek settings. Use Check drives on the dock screen.')
+            if reading['flags'] & dock.bench.STATUS_FAULTS:
+                raise DockError(f'{LABELS[drive.node]} reports fault 0x{reading["flags"]:02X}. Use Check drives on the dock screen.')
+            if (not math.isclose(reading['ppm'], expected_ppm)
+                    or drive.parameter(0x3D, 4) != HOME_PULSES_PER_REV):
+                raise DockError(f'{LABELS[drive.node]} must be verified at 1/64 before Home/Level.')
+
+        backoff = True
+        if all('home' in old_refs.get(side, {}) for side in sides):
+            gaps = {
+                side: ((readings[side]['position'] - old_refs[side]['home'])
+                       * old_refs[side]['sign'] / old_refs[side]['ppm'])
+                for side in sides
+            }
+            full_step_mm = MM_PER_REV / 200
+            if any(not -full_step_mm <= gap <= pickup_mm + full_step_mm
+                   for gap in gaps.values()):
+                raise DockError(f'Dock {dock_id} is outside its measured travel. Jog into clear travel before homing.')
+            if max(gaps.values()) > park_mm + full_step_mm:
+                approach = step('Approaching UP PARK', 'go_up', speed=HOME_APPROACH_SPEED)
+                require_parked(approach, ('in position', 'Already in position'),
+                               f'Dock {dock_id} did not verify parked at its previous UP PARK.')
+                backoff = False
+            else:
+                # The carriage is already in the short seek region. Back off
+                # only when a side could still be touching its upper stop.
+                backoff = min(gaps.values()) <= full_step_mm
+
+        with dock.lock:
+            dock.forget_reference(dock_id)
+        if backoff:
+            backed = step('Backing off 1 mm', 'backoff', travel=HOME_BACKOFF_MM)
+            require_parked(backed, ('in position',), f'Dock {dock_id} did not complete its 1 mm backoff.')
+
+        seek = step('Finding both upper stops', 'seek', travel=seek_mm,
+                    stall_pulses=HOME_ERROR_PULSES,
+                    seek_current=HOME_CURRENT_TENTHS)
+        require_parked(seek, ('Both stalls confirmed',),
+                       f'Dock {dock_id} did not confirm both upper stops within the {seek_mm:g} mm seek.')
+        if seek.get('settings_restored') is False:
+            raise DockError(f'Dock {dock_id} seek settings could not be restored.')
+        cleared = step('Clearing the expected stalls', 'clear_stall')
+        require_parked(cleared, ('Stall flags clear', 'Stall flags cleared'),
+                       f'Dock {dock_id} stalls could not be cleared while parked.')
+
+        references = {}
+        up_targets = {}
+        for drive in drives:
+            # Capture each stopped encoder after the stall has been cleared,
+            # matching the parked reference used for the physical measurements.
+            profile(drive, drive.side == 'left', False, False)
+            if not math.isclose(drive.ppm, expected_ppm) or dock.settings_need_restore(drive):
+                raise DockError(f'{LABELS[drive.node]} home scale or working settings are unverified.')
+            home = drive.before
+            if abs(home - seek['final'][drive.side]) > drive.tolerance:
+                raise DockError(f'{LABELS[drive.node]} shifted while clearing the home stall.')
+            up = home + drive.down_sign * round(park_mm * drive.ppm)
+            down = home + drive.down_sign * round(pickup_mm * drive.ppm)
+            if not all(-(1 << 31) <= p < (1 << 31) for p in (up, down)):
+                raise DockError(f'{LABELS[drive.node]} dock reference exceeds the position range.')
+            references[drive.side] = {
+                'home': home, 'up': up, 'down': down, 'sign': drive.down_sign,
+                'ppm': drive.ppm, 'cw': drive.side == 'left',
+            }
+            up_targets[drive.node] = up
+
+        parked = step('Moving to staged UP PARK', 'jog_down', travel=park_mm)
+        require_parked(parked, ('in position',), f'Dock {dock_id} did not confirm the staged UP PARK.')
+        positions = {}
+        for drive in drives:
+            profile(drive, drive.side == 'left', False, False)
+            if not math.isclose(drive.ppm, expected_ppm):
+                raise DockError(f'{LABELS[drive.node]} microstep scale changed during Home/Level.')
+            positions[drive.node] = drive.before
+        result['endpoint_skew_mm'] = check_dock_endpoint(dock_id, drives, positions, up_targets)
+        dock.check()
+        with dock.lock:
+            dock.refs[dock_id] = references
+            for drive in drives:
+                dock.last_position[drive.node] = positions[drive.node]
+        result.update(outcome='Homed at UP PARK', references=references,
+                      final={drive.side: positions[drive.node] for drive in drives}, parked=True)
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
+        with dock.lock:
+            dock.forget_reference(dock_id)
+        raise
+
+
+REFERENCE_DIRECTORY = Path('/run/u1x12-dock-references-v1')
+HOST_BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+REFERENCE_SIDES = ('left', 'right')
+REFERENCE_STROKE_MM = 400.0
+# UIM342 IE[10] controls notification for the PVT/PT FIFO. Dock motion is PTP.
+# Writes with MO=1 are volatile (UIM342 manual V6.05 section 6.3).
+POWER_MARKER_COMMAND = 0x07
+POWER_MARKER_INDEX = 10
+
+
+def write_reference_json(path, value, *, durable=False):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix='.dock-ref-', delete=False) as stream:
+        try:
+            json.dump(value, stream)
+            stream.flush()
+            if durable:
+                os.fsync(stream.fileno())
+            os.replace(stream.name, path)
+        finally:
+            if os.path.exists(stream.name):
+                os.unlink(stream.name)
+    if durable:
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def position_count(value):
+    return type(value) is int and -(1 << 31) <= value < (1 << 31)
+
+
+def reference_valid(record, dock):
+    refs = record['refs']
+    drives = record['drives']
+    if set(refs) != set(REFERENCE_SIDES) or set(drives) != set(REFERENCE_SIDES):
+        return False
+    for side, node in zip(REFERENCE_SIDES, NODES[dock]):
+        ref, saved = refs[side], drives[side]
+        ppm, sign, up, down = ref['ppm'], ref['sign'], ref['up'], ref['down']
+        if (ppm not in {200 * n / MM_PER_REV for n in (1, 2, 4, 8, 16, 32, 64, 128)}
+                or type(sign) is not int or sign not in (-1, 1) or ref['cw'] is not (side == 'left')
+                or not all(position_count(p) for p in (up, down, saved['position']))
+                or abs((down - up) * sign - REFERENCE_STROKE_MM * ppm) > 1
+                or saved['serial'] != SERIALS[node]
+                or type(saved['marker']) is not int or saved['marker'] not in (0, 1)):
+            return False
+        if 'home' in ref:
+            pickup_mm = HOME_PICKUP_MM.get(dock)
+            if (pickup_mm is None or not position_count(ref['home'])
+                    or up != ref['home'] + sign * round((pickup_mm - REFERENCE_STROKE_MM) * ppm)
+                    or down != ref['home'] + sign * round(pickup_mm * ppm)):
+                return False
+    return True
+
+
+class DockReferenceStore:
+    def __init__(self, report_path):
+        self.directory = REFERENCE_DIRECTORY
+        self.marker_defaults = report_path.with_name('dock-reference-notification-defaults.json')
+        self.markers = {}
+        self.pending_markers = set()
+        self.unsupported = set()
+        self.homing = set()
+        try:
+            self.boot_id = HOST_BOOT_ID.read_text().strip()
+        except OSError:
+            self.boot_id = ''
+
+    def file(self, dock):
+        return self.directory / f'dock-{dock}.json'
+
+    def discard(self, dock):
+        try:
+            self.file(dock).unlink()
+        except FileNotFoundError:
+            pass
+
+    def restore(self, controller):
+        if not self.boot_id:
+            return
+        for dock, nodes in NODES.items():
+            try:
+                record = json.loads(self.file(dock).read_text())
+                if record['boot_id'] != self.boot_id or not reference_valid(record, dock):
+                    continue
+                controller.refs[dock] = record['refs']
+                for side, node in zip(REFERENCE_SIDES, nodes):
+                    saved = record['drives'][side]
+                    self.markers[node] = saved['marker']
+                    controller.last_position[node] = saved['position']
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                continue
+
+    def checkpoint(self, controller, dock, result):
+        if not self.boot_id or dock in self.homing:
+            return
+        with controller.lock:
+            refs = copy.deepcopy(controller.refs[dock])
+            nodes = NODES[dock]
+            if (set(refs) != set(REFERENCE_SIDES)
+                    or any(node not in self.markers or node in self.pending_markers
+                           or node not in controller.last_position for node in nodes)):
+                return
+            drives = {
+                side: {'serial': SERIALS[node], 'marker': self.markers[node],
+                       'position': controller.last_position[node]}
+                for side, node in zip(REFERENCE_SIDES, nodes)
+            }
+        record = {'boot_id': self.boot_id, 'refs': refs, 'drives': drives}
+        if not reference_valid(record, dock):
+            return
+        try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_reference_json(self.file(dock), record)
+        except OSError as exc:
+            result['reference_checkpoint_error'] = str(exc)
+
+    def matches(self, drive):
+        expected = self.markers.get(drive.node)
+        if expected is None:
+            return True
+        if drive.parameter(POWER_MARKER_COMMAND, POWER_MARKER_INDEX) == expected:
+            return True
+        self.markers.pop(drive.node, None)
+        self.pending_markers.discard(drive.node)
+        return False
+
+    def mark_power_session(self, drive, result):
+        if not self.boot_id or drive.node in self.markers or drive.node in self.unsupported:
+            return
+        if drive.call(drive.bench.output_state) != 1 or drive.parameter(0x10, 5) != 1:
+            raise DockError('A volatile marker requires enabled output and an engaged brake.')
+        try:
+            current = drive.parameter(POWER_MARKER_COMMAND, POWER_MARKER_INDEX)
+            if current not in (0, 1):
+                raise DockError('Unexpected FIFO notification readback.')
+            try:
+                defaults = json.loads(self.marker_defaults.read_text())
+            except FileNotFoundError:
+                defaults = {}
+            serial = str(SERIALS[drive.node])
+            if serial not in defaults:
+                defaults[serial] = current
+                write_reference_json(self.marker_defaults, defaults, durable=True)
+            default = defaults[serial]
+            if type(default) is not int or default not in (0, 1):
+                raise DockError('Invalid FIFO notification baseline.')
+            expected = 1 - default
+            if current != expected:
+                payload = struct.pack('<BH', POWER_MARKER_INDEX, expected)
+                drive.exchange(POWER_MARKER_COMMAND, (3,), payload, prefix=payload)
+            if drive.parameter(POWER_MARKER_COMMAND, POWER_MARKER_INDEX) != expected:
+                raise DockError('Volatile marker could not be verified.')
+            self.markers[drive.node] = expected
+            self.pending_markers.add(drive.node)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            # Encoder position remains usable in this controller instance.
+            # Omit restart recovery for a drive whose volatile marker failed.
+            self.unsupported.add(drive.node)
+            result.setdefault('reference_marker_errors', {})[drive.side] = str(exc)
+        if drive.call(drive.bench.output_state) != 1 or drive.parameter(0x10, 5) != 1:
+            raise DockError('Drive output or brake changed during reference setup.')
+
+    def verify_parked_markers(self, drives, final, result):
+        for drive in drives:
+            if drive.node not in final or drive.node not in self.pending_markers:
+                continue
+            try:
+                if not self.matches(drive):
+                    raise DockError('Volatile marker did not remain after parking.')
+            except (OSError, RuntimeError) as exc:
+                self.markers.pop(drive.node, None)
+                self.unsupported.add(drive.node)
+                result.setdefault('reference_marker_errors', {})[drive.side] = str(exc)
+            finally:
+                self.pending_markers.discard(drive.node)
+
+
+def stopped_reference_verified(controller, drives, final, problems, origins, targets, feedback):
+    if (not drives or problems or len(final) != len(drives)
+            or feedback.get('trip') or feedback.get('drive_stalled')):
+        return False
+    travel = []
+    for drive in drives:
+        node = drive.node
+        origin = origins.get(node, drive.before)
+        target = targets.get(node, origin)
+        low, high = sorted((origin, target))
+        if (getattr(drive, 'motion_fault', False) or drive.flags & controller.bench.STATUS_FAULTS
+                or not low - drive.tolerance <= final[node] <= high + drive.tolerance):
+            return False
+        try:
+            if not controller.reference_store.matches(drive):
+                return False
+        except (RuntimeError, OSError):
+            return False
+        travel.append((final[node] - origin) * drive.down_sign / drive.ppm)
+    return len(travel) == 1 or abs(travel[0] - travel[1]) <= PAIR_DELTA
+
+
+def recover_powered_reference(controller, dock, drives, final, problems, targets, result):
+    controller.reference_store.verify_parked_markers(drives, final, result)
+    allowed = stopped_reference_verified(controller, drives, final, problems, targets, targets, {})
+    if allowed:
+        try:
+            check_dock_endpoint(dock, drives, final, targets)
+        except DockError:
+            allowed = False
+    with controller.lock:
+        if allowed:
+            for drive in drives:
+                position = final[drive.node]
+                controller.last_position[drive.node] = position
+                reading = controller.readings[dock].setdefault(
+                    drive.side, {'node': drive.node, 'serial': SERIALS[drive.node], 'ppm': drive.ppm,
+                                 'native_qe': None, 'restore_pending': False})
+                reading.update(position=position, flags=drive.flags)
+            if controller.refs[dock]:
+                result['reference_retained'] = True
+        else:
+            controller.forget_reference(dock)
+            for drive in drives:
+                controller.readings[dock].pop(drive.side, None)
+                controller.last_position.pop(drive.node, None)
+    if allowed:
+        controller.reference_store.checkpoint(controller, dock, result)
+
+
+
+class Dock:
+    """One managed CAN motion owner. GET requests serve cached observations."""
+
+    def __init__(self, *, enabled, report_path, motion_lock):
+        self.enabled = enabled
+        self.report_path = report_path
+        self.motion_lock = motion_lock
+        self.lock = threading.Lock()
+        self.refs = {dock: {} for dock in NODES}
+        self.readings = {dock: {} for dock in NODES}
+        self.last_position = {}
+        self.last_jobs = {dock: {} for dock in NODES}
+        self.history = OrderedDict()
+        self.pending = None
+        self.abort = threading.Event()
+        self.abort_message = ''
+        self.lease = 0.
+        self.bench, self.setup, self.paired = load_releases()
+        self.reference_store = DockReferenceStore(report_path)
+        if self.enabled:
+            self.reference_store.restore(self)
+        from dock2_swap import Dock2Swap
+        self.swap_test = Dock2Swap(self)
+
+    def settings_record(self, drive):
+        return self.report_path.with_name(f'dock-seek-settings-node-{drive.node}.json')
+
+    def record_seek_settings(self, drive, settings):
+        path = self.settings_record(drive)
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix='.dock-seek-', delete=False) as stream:
+            try:
+                json.dump(settings, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.replace(stream.name, path)
+            finally:
+                if os.path.exists(stream.name):
+                    os.unlink(stream.name)
+
+    def settings_need_restore(self, drive):
+        path = self.settings_record(drive)
+        try:
+            settings = json.loads(path.read_text())
+        except FileNotFoundError:
+            return False
+        if (not isinstance(settings, dict) or not settings
+                or any(name not in SEEK_PARAMETERS or type(value) is not int or not 0 <= value <= 65535
+                       for name, value in settings.items())):
+            raise DockError(f'{LABELS[drive.node]} has an unreadable seek settings record.')
+        if any(drive.parameter(SEEK_PARAMETERS[name], 1) != value for name, value in settings.items()):
+            return True
+        path.unlink()
+        return False
+
+    def read(self, client):
+        with self.lock:
+            if self.pending and self.pending['client'] == client:
+                self.lease = time.monotonic() + PHONE_HOME_S
+            return copy.deepcopy({
+                'schema': 1, 'available': self.enabled,
+                'busy': self.motion_lock.locked(), 'active': self.pending,
+                'docks': {dock: {'references': self.refs[dock], 'drives': self.readings[dock],
+                                 'results': self.last_jobs[dock]} for dock in NODES},
+            })
+
+    def start(self, command):
+        validate(command)
+        if not self.enabled:
+            raise DockError('Open the managed touchscreen to use CAN dock controls.')
+        with self.lock:
+            if command['action'] == 'stop':
+                if self.pending and self.pending['action'] in CARRIAGE_ACTIONS:
+                    raise DockError('CAN Dock STOP applies to dock drives.')
+                if self.pending:
+                    self.abort_message = 'Stopped by operator.'
+                    self.abort.set()
+                return {'id': command['id']}
+            previous = self.history.get(command['id'])
+            if previous is not None:
+                if previous != command:
+                    raise DockError('Request ID was already used.')
+                return {'id': command['id']}
+            if not self.motion_lock.acquire(blocking=False):
+                raise DockError('Finish the current printer or dock action.')
+            self.abort.clear()
+            self.abort_message = ''
+            self.lease = time.monotonic() + PHONE_HOME_S
+            self.pending = {key: command[key] for key in ('id', 'client', 'dock', 'side', 'action')}
+            self.pending['stage'] = 'Checking printer and drives'
+            self.history[command['id']] = command
+            while len(self.history) > 32:
+                self.history.popitem(last=False)
+            try:
+                threading.Thread(target=self.run, args=(command,), name='can-dock-test').start()
+            except RuntimeError:
+                self.pending = None
+                self.history.pop(command['id'])
+                self.motion_lock.release()
+                raise
+            return {'id': command['id']}
+
+    def check(self):
+        if self.abort.is_set():
+            raise DockError(self.abort_message or 'Stop requested.')
+        if time.monotonic() > self.lease:
+            raise DockError('Touchscreen feedback timed out. Move aborted.')
+
+    def watch_printer(self, done, move_abort, check_ready):
+        while not done.wait(.30):
+            try:
+                check_ready()
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+                if not done.is_set() and not move_abort.is_set():
+                    self.abort_message = 'Printer readiness changed. Move aborted.'
+                    move_abort.set()
+                return
+
+    def update_positions(self, dock, positions):
+        with self.lock:
+            for side, position in positions.items():
+                self.readings[dock][side]['position'] = position
+
+    def run(self, command):
+        dock = command['dock']
+        action = command['action']
+        bucket = command['side'] if action in (*LEVEL_SETTINGS_ACTIONS, 'backoff', 'inspect_level') else 'dock'
+        result = {'id': command['id'], 'dock': dock, 'action': action, 'side': command['side']}
+        if action in MOVE_ACTIONS:
+            result.update(speed=command['speed'], accel=command['accel'])
+            if 'travel' in command:
+                result['requested_travel_mm'] = command['travel']
+        home_started = False
+        try:
+            require_idle()
+            self.check()
+            if Path(__file__).with_name('manual_toolheads.js').is_file() and action != 'probe':
+                if self.swap_test.native(timeout=.65).get('manual_state') != 'idle':
+                    raise DockError('Finish or recover the AUX Toolheads session before using dock controls.')
+            if action in DESCENTS:
+                stage_manual_descent(self)
+            if action in CARRIAGE_ACTIONS:
+                self.carriage(action, result)
+            else:
+                with bus_session(self.bench) as (iface, bus):
+                    home_started = action == 'home_level'
+                    self.operate(iface, bus, command, result)
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            result['error'] = str(exc)
+            if home_started:
+                with self.lock:
+                    self.forget_reference(dock)
+        finally:
+            with self.lock:
+                self.last_jobs[dock][bucket] = result
+                self.pending = None
+                self.motion_lock.release()
+            try:
+                self.report_path.write_text(json.dumps(result, indent=2) + '\n')
+            except OSError:
+                pass
+
+    def carriage(self, action, result):
+        home = action == 'home_xy'
+        with self.lock:
+            self.pending['stage'] = 'Lowering bed and homing X/Y' if home else 'Releasing carriage X/Y'
+        request = Request('http://127.0.0.1:7125/printer/gcode/script',
+                          data=json.dumps({'script': CARRIAGE_ACTIONS[action]}).encode(),
+                          headers={'Content-Type': 'application/json'})
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=100) as response:
+                reply = json.load(response)
+        except HTTPError as exc:
+            try:
+                detail = json.load(exc)['error']['message']
+            except (ValueError, TypeError, KeyError):
+                detail = str(exc)
+            raise DockError(detail) from None
+        if reply.get('result') != 'ok':
+            raise DockError('Klipper did not acknowledge the carriage action.')
+        result['outcome'] = ('Bed down 30 mm or more. Front XY home complete.' if home else
+                             'Carriage X/Y released. Home XY Only before powered jogging.')
+
+    def forget_reference(self, dock):
+        self.refs[dock].clear()
+        self.reference_store.discard(dock)
+
+    def operate(self, iface, bus, command, result, *, check_ready=None, down_hold=None, resume_from=None):
+        if command['action'] in DESCENTS and down_hold is None:
+            previous_ready = check_ready
+
+            def ready_for_descent():
+                require_idle(manual_down=True)
+                if previous_ready is not None:
+                    previous_ready()
+
+            check_ready = ready_for_descent
+            check_ready()
+        dock = command['dock']
+        home = command['action'] == 'home_level'
+        if home:
+            self.reference_store.discard(dock)
+            self.reference_store.homing.add(dock)
+        try:
+            return self.operate_checked(iface, bus, command, result, check_ready=check_ready,
+                                        down_hold=down_hold, retry_from=resume_from)
+        except QueuedPositionTimeout as exc:
+            if resume_from is not None or exc.retry_from is None:
+                raise
+            first = dict(result, error=str(exc))
+            result.clear()
+            result.update({key: first[key] for key in ('id', 'dock', 'action', 'side') if key in first})
+            result['feedback_retry'] = first
+            self.check()
+            check_ready()
+            return self.operate_checked(iface, bus, command, result, check_ready=check_ready,
+                                        down_hold=down_hold, retry_from=exc.retry_from)
+        finally:
+            if home:
+                self.reference_store.homing.discard(dock)
+            if result.get('parked') is True:
+                self.reference_store.checkpoint(self, dock, result)
+
+    def operate_checked(self, iface, bus, command, result, *, check_ready=None, down_hold=None, retry_from=None):
+        timing = {'drive_enter_s': time.monotonic()}
+        if down_hold is not None:
+            result['handoff_timing'] = timing
+        dock, side, action = command['dock'], command['side'], command['action']
+        if retry_from is not None and (down_hold is None or action not in ('go_up', 'go_down')):
+            raise DockError('A parked continuation requires a supervised dock lift.')
+        if action == 'home_level':
+            return home_level_dock(self, iface, bus, command, result)
+        if down_hold is not None:
+            pending = self.pending or {}
+            if (dock != down_hold.bank or side != 'both' or action not in ('go_up', 'go_down')
+                    or check_ready is None or down_hold.bus is not bus
+                    or pending.get('action') != 'dock2_swap' or pending.get('dock') != dock):
+                raise DockError('Powered hold requires a supervised move of this dock pair.')
+            if bool(down_hold.drives) != (action == 'go_up' and retry_from is None):
+                raise DockError(f'Dock {dock} powered hold is out of sequence.')
+        start_powered = down_hold is not None and action == 'go_up' and retry_from is None
+        finish_powered = down_hold is not None and action == 'go_down'
+        level_check = action == 'check_seek'
+        is_level = action in (*LEVEL_SETTINGS_ACTIONS, 'backoff', 'inspect_level')
+        level_pair = action == 'seek' and side == 'both'
+        allow_latched_fault = action in PARKED_ACTIONS
+        selects = ('left', 'right') if side == 'both' else (side,)
+        pairs = dict(zip(('left', 'right'), NODES[dock]))
+        drives = [self.paired.Drive(self.setup, self.bench, bus, pairs[s]) for s in selects]
+        for drive, tag in zip(drives, selects):
+            drive.side = tag
+            try:
+                profile(drive, command['down_cw'] == tag, is_level, True, powered=start_powered)
+                same_power_session = self.reference_store.matches(drive)
+            except (RuntimeError, OSError):
+                with self.lock:
+                    if drive.node not in self.reference_store.markers:
+                        self.forget_reference(dock)
+                    self.readings[dock].pop(tag, None)
+                raise
+            fault = bool(drive.flags & self.bench.STATUS_FAULTS)
+            if not same_power_session or fault:
+                with self.lock:
+                    self.forget_reference(dock)
+            if fault and not allow_latched_fault:
+                raise DockError(f'{LABELS[drive.node]} stopped with fault 0x{drive.flags:02X}. Use Check drives on the dock screen.')
+            restore_pending = self.settings_need_restore(drive)
+            with self.lock:
+                old_position = self.last_position.get(drive.node, drive.before)
+                if (abs(old_position - drive.before) > drive.tolerance
+                        or drive.flags & self.bench.STATUS_FAULTS):
+                    self.forget_reference(dock)
+                self.readings[dock][tag] = {'node': drive.node, 'serial': SERIALS[drive.node],
+                    'position': drive.before, 'ppm': drive.ppm, 'native_qe': drive.prior_qe,
+                    'flags': drive.flags, 'restore_pending': restore_pending}
+            if restore_pending and (action in MOVE_ACTIONS or level_check):
+                raise DockError(f'{LABELS[drive.node]} seek settings await restoration. Secure and power-cycle the drive.')
+        with self.lock:
+            for drive in drives:
+                self.last_position[drive.node] = drive.before
+                ref = self.refs[dock].get(drive.side)
+                if ref and (ref['sign'] != drive.down_sign or ref['ppm'] != drive.ppm):
+                    self.forget_reference(dock)
+            refs = copy.deepcopy(self.refs[dock])
+        if action == 'inspect_level':
+            settings = {}
+            for drive in drives:
+                current = {'working_current_a': drive.parameter(0x10, 1) / 10,
+                           'idle_current_pct': drive.parameter(0x10, 2)}
+                with self.lock:
+                    self.readings[dock][drive.side].update(current)
+                settings[drive.side] = dict(current, drive_error_limit=drive.prior_qe, flags=f'0x{drive.flags:02X}')
+            result.update(drives=settings, parked=True)
+            if side != 'both':
+                result.update(settings[side])
+        if action == 'clear_stall':
+            for drive in drives:
+                if drive.flags & self.bench.STATUS_FAULTS and (not drive.flags & STALL or drive.flags & LOCKDOWN):
+                    raise DockError(f'{LABELS[drive.node]} needs fault recovery. Status 0x{drive.flags:02X}.')
+            cleared = {}
+            for drive in drives:
+                if drive.flags & STALL:
+                    # MS[0]=0 acknowledges status while the drive is parked.
+                    drive.exchange(0x11, (8,), b'\x00\x00', prefix=b'\x00')
+                flags, speed, position = drive.call(self.bench.motion_sample)
+                parked = (bool(flags & self.bench.STOPPED) and speed == 0
+                          and drive.call(self.bench.output_state) == 0 and drive.parameter(0x10, 5) == 1)
+                cleared[drive.side] = {'flags_before': f'0x{drive.flags:02X}', 'flags': f'0x{flags:02X}'}
+                with self.lock:
+                    self.readings[dock][drive.side].update(flags=flags, position=position)
+                    self.last_position[drive.node] = position
+                if not parked or flags & self.bench.STATUS_FAULTS:
+                    raise DockError(f'{LABELS[drive.node]} still needs attention. Status 0x{flags:02X}.')
+            result.update(outcome='Stall flags clear', drives=cleared, parked=True)
+            if side != 'both':
+                result.update(cleared[side])
+            return
+        if action in ('probe', 'inspect_level'):
+            faults = [f'{LABELS[d.node]} 0x{d.flags:02X}' for d in drives if d.flags & self.bench.STATUS_FAULTS]
+            result['outcome'] = 'Parked · fault ' + ', '.join(faults) if faults else f'{iface}: selected drives verified parked'
+            return
+        if action.startswith('go_') and any(
+                refs.get(tag, {}).get('down') is None for tag in ('left', 'right')):
+            raise DockError(f'Run Dock {dock} Home/Level first.')
+        targets = {} if level_check else targets_for(drives, command, refs)
+        manual_descent = down_hold is None and action in DESCENTS
+        if down_hold is None and action == 'go_up' and any(
+                (targets[d.node]-d.before)*d.down_sign > 0 for d in drives):
+            raise DockError('UP target would descend. Inspect dock references.')
+        retry_at_endpoint = False
+        if down_hold is not None:
+            endpoint = 'down' if start_powered else 'up'
+            start_targets = (retry_from if retry_from is not None
+                             else {d.node: refs[d.side][endpoint] for d in drives})
+            start_positions = {d.node: d.before for d in drives}
+            result['start_skew_mm'] = check_dock_endpoint(dock, drives, start_positions, start_targets)
+            if retry_from is not None:
+                endpoint_skew = continuation_endpoint(dock, action, drives, start_positions, targets)
+                retry_at_endpoint = endpoint_skew is not None
+                result['resumed_from_park'] = True
+                if retry_at_endpoint and action == 'go_up':
+                    self.check()
+                    check_ready()
+                    self.check()
+                    result.update(outcome='in position', parked=True, held=False, endpoint_skew_mm=endpoint_skew,
+                                  final={d.side: d.before for d in drives})
+                    return
+        if retry_from is None and action.startswith('go_') and all(targets[d.node] == d.before for d in drives):
+            result['outcome'] = 'Already in position'
+            result['parked'] = True
+            return
+        updates, originals = {}, {}
+        if action in LEVEL_SETTINGS_ACTIONS:
+            error_limit = command['stall_pulses']
+            setup = {}
+            for drive in drives:
+                working = drive.parameter(0x10, 1)
+                seek = command.get('seek_current', 0) or working
+                with self.lock:
+                    self.readings[dock][drive.side]['working_current_a'] = working / 10
+                if seek > working:
+                    raise DockError(f'{LABELS[drive.node]} seek current must be at most the stored {working / 10:.1f} A.')
+                if level_pair:
+                    # UIM342 V6.05 section 1.5 specifies IL[16] for stall reaction.
+                    mode = drive.parameter(0x34, 16)
+                    if mode == 1:
+                        raise DockError(f'{LABELS[drive.node]} is set to freewheel on stall (IL[16] = 1).')
+                    if mode != 0:
+                        raise DockError(f'{LABELS[drive.node]} returned unknown IL[16] value 0x{mode:04X}.')
+                setup[drive.side] = {'native_qe': drive.prior_qe, 'test_qe': error_limit,
+                                     'working_current_a': working / 10, 'seek_current_a': seek / 10}
+                changes = [(name, original, value) for name, original, value in
+                           (('MT[1]', working, seek), ('QE[1]', drive.prior_qe, error_limit)) if original != value]
+                if changes:
+                    originals[drive.node] = {name: old for name, old, _ in changes}
+                    updates[drive.node] = {name: new for name, _, new in changes}
+            result.update(drives=setup)
+            if not level_check:
+                result.update(max_travel_mm=command['travel'], speed=command['speed'], accel=command['accel'])
+            if side != 'both':
+                result.update(setup[side])
+        self.check()
+        if manual_descent:
+            check_ready()
+            self.check()
+        self.reference_store.discard(dock)
+        timing['profile_ready_s'] = time.monotonic()
+        if finish_powered:
+            result['idle_current_pct'] = down_hold.start(drives, targets)
+        position_reader = KernelPositionReader(bus) if len(drives) == 2 and not level_check else None
+        with self.lock:
+            self.pending['stage'] = ('Staging from powered hold' if start_powered
+                                     else 'Checking settings with brakes engaged' if level_check
+                                     else 'Enabling outputs and releasing brakes')
+        touched, restore = list(drives) if down_hold is not None else [], {}
+        guard_done = threading.Event()
+        watcher = threading.Thread(target=self.watch_printer,
+                                   args=(guard_done, self.abort, check_ready or require_idle), daemon=True)
+        watcher.start()
+        abort_move = True
+        motion_error = None
+        queued_position_error = None
+        origins = {}
+        reached = {}
+        holding = None
+        after_enable = {}
+        try:
+            for drive in drives:
+                self.check()
+                if down_hold is None:
+                    touched.append(drive)
+                if level_check:
+                    drive.call(self.bench.set_output, enabled=True)
+                    drive.call(self.bench.position_near, drive.before, drive.tolerance)
+                else:
+                    after_enable[drive.side] = prepare(drive, command, powered=start_powered)
+                    if not start_powered:
+                        self.reference_store.mark_power_session(drive, result)
+            for drive in drives:
+                if drive.node not in updates:
+                    continue
+                self.check()
+                self.record_seek_settings(drive, originals[drive.node])
+                restore[drive.node] = originals[drive.node]
+                for name, value in updates[drive.node].items():
+                    set_seek_parameter(drive, name, value)
+            self.check()
+            if level_check:
+                for drive in drives:
+                    drive.call(self.bench.position_near, drive.before, drive.tolerance)
+                    if drive.parameter(0x10, 5) != 1:
+                        raise DockError(f'{LABELS[drive.node]} brake unverified during settings check.')
+                result['outcome'] = 'Seek settings verified'
+                abort_move = False
+                return
+            timing['brake_start_s'] = time.monotonic()
+            if not start_powered:
+                brake_group(drives, engaged=False)
+            timing['brake_ready_s'] = time.monotonic()
+            for drive in drives:
+                position = drive.call(self.bench.position_near, drive.before, drive.tolerance)
+                if action.startswith('go_'):
+                    checked_taught_range(drive, refs[drive.side], position)
+                else:
+                    # Bound a relative jog from the position after brake release.
+                    targets[drive.node] += position - drive.before
+                origins[drive.node] = position
+                if not -(1 << 31) <= targets[drive.node] < (1 << 31):
+                    raise DockError('Target exceeds controller range after brake release.')
+            if len(drives) == 2:
+                displacement = [abs(targets[d.node] - origins[d.node]) / d.ppm for d in drives]
+                if abs(displacement[0] - displacement[1]) > 1.0:
+                    raise DockError('Travel mismatch after brake release.')
+            if down_hold is not None:
+                result['start_handoff'] = {
+                    d.side: {'before': d.before, 'after_enable': after_enable[d.side],
+                             'before_move': origins[d.node]} for d in drives}
+                result['before_move_skew_mm'] = check_dock_endpoint(dock, drives, origins, start_targets)
+            if retry_from is not None:
+                endpoint_skew = continuation_endpoint(dock, action, drives, origins, targets)
+                if retry_at_endpoint != (endpoint_skew is not None):
+                    raise DockError(f'Dock {dock} shifted while preparing its continuation.')
+                check_ready()
+                if retry_at_endpoint:
+                    # The rack already reached DOWN. Establish its powered
+                    # hold at standstill before the interlock permits entry.
+                    holding, result['endpoint_skew_mm'] = down_hold.verify()
+                    self.check()
+                    result['outcome'] = 'in position'
+                    abort_move = False
+                    return
+            if manual_descent:
+                check_ready()
+                self.check()
+            for drive in drives:
+                self.paired.stage_move(drive, origins[drive.node], targets[drive.node])
+            self.check()
+            with stall_events(self.bench, iface, drives, level_pair=level_pair) as alarms:
+                with self.lock:
+                    self.pending['stage'] = 'Seeking UP' if action == 'seek' else 'Moving'
+                prior_timeout = self.bench.CAN_TIMEOUT_S
+                try:
+                    self.bench.CAN_TIMEOUT_S = FEEDBACK_TIMEOUT
+                    started = self.paired.begin_pair(self.bench, bus, drives)
+                    timing.update(bg_s=started, bg_ack_s=time.monotonic())
+                finally:
+                    self.bench.CAN_TIMEOUT_S = prior_timeout
+
+                def publish(positions):
+                    reached.update(positions)
+                    self.update_positions(dock, positions)
+                    if level_pair and len(feedback['stall_positions']) == 1:
+                        stopped_side = next(iter(feedback['stall_positions']))
+                        pending_side = 'right' if stopped_side == 'left' else 'left'
+                        with self.lock:
+                            self.pending['stage'] = f'{stopped_side.title()} stalled. Seeking {pending_side}.'
+                feedback = result.setdefault('pair_feedback', {}) if len(drives) == 2 else None
+                result.update(wait_moves(self.bench, drives, targets, origins, started, command,
+                                         self.check, alarms, publish, feedback, position_reader))
+            if result['outcome'] != 'drive stall reported':
+                if finish_powered:
+                    holding, result['endpoint_skew_mm'] = down_hold.verify()
+                self.check()
+                abort_move = False
+        except QueuedPositionTimeout as exc:
+            motion_error = str(exc)
+            if retry_from is not None or not (start_powered and exc.complete_pair or finish_powered):
+                raise
+            queued_position_error = exc
+        except (RuntimeError, OSError) as exc:
+            motion_error = str(exc)
+            raise
+        finally:
+            retained_hold = holding is not None and not abort_move
+            try:
+                with self.lock:
+                    self.pending['stage'] = ('Holding at DOWN' if retained_hold else
+                                             'Stopping and checking brakes' if abort_move else 'Checking brakes')
+                    if level_check:
+                        self.pending['stage'] = 'Restoring settings and verifying park'
+                    elif level_pair:
+                        self.forget_reference(dock)
+                if retained_hold:
+                    final, problems = holding, []
+                else:
+                    final, problems = park_all(self.bench, bus, touched, restore, abort_move,
+                                               require_all=down_hold is not None or level_pair or level_check)
+                    if down_hold is not None and len(final) == len(drives) and not problems:
+                        down_hold.clear()
+            finally:
+                guard_done.set()
+                if down_hold is not None:
+                    watcher.join()
+            pending_restore = set(restore)
+            for drive in touched:
+                if drive.node in final and drive.node in restore:
+                    try:
+                        if not self.settings_need_restore(drive):
+                            pending_restore.remove(drive.node)
+                    except (RuntimeError, OSError, ValueError) as exc:
+                        problems.append(f'{LABELS[drive.node]} seek settings readback failed: {exc}')
+            if pending_restore:
+                problems.append('Seek settings unverified. Secure and power-cycle the affected drive.')
+            if restore:
+                result['settings_restored'] = not pending_restore
+            result['parked'] = not retained_hold and len(final) == len(touched) and bool(touched)
+            if down_hold is not None:
+                result['held'] = retained_hold
+            with self.lock:
+                for drive in touched:
+                    position = final.get(drive.node)
+                    if position is None:
+                        self.readings[dock].pop(drive.side, None)
+                        self.forget_reference(dock)
+                        continue
+                    self.last_position[drive.node] = position
+                    self.readings[dock][drive.side]['position'] = position
+                    self.readings[dock][drive.side]['flags'] = drive.flags
+                    self.readings[dock][drive.side]['restore_pending'] = drive.node in pending_restore
+                    if level_check and abs(position - drive.before) > drive.tolerance:
+                        self.forget_reference(dock)
+                        problems.append(f'{LABELS[drive.node]} position shifted during the settings check.')
+                    if (not abort_move and drive.node in origins and
+                            abs(position - reached.get(drive.side, position)) > drive.tolerance):
+                        self.forget_reference(dock)
+            result['final'] = {d.side: final[d.node] for d in drives if d.node in final}
+            result['travel_mm'] = {d.side: round((final[d.node] - origins[d.node]) * d.down_sign / d.ppm, 3)
+                                   for d in drives if d.node in final and d.node in origins}
+            if result['parked']:
+                self.reference_store.verify_parked_markers(touched, final, result)
+            if abort_move and touched:
+                evidence = result.get('pair_feedback', {}).copy()
+                evidence['drive_stalled'] = result.get('outcome') == 'drive stall reported'
+                if not stopped_reference_verified(self, touched, final, problems, origins, targets, evidence):
+                    with self.lock:
+                        self.forget_reference(dock)
+                elif self.refs[dock]:
+                    result['reference_retained'] = True
+            if problems:
+                if motion_error:
+                    problems.insert(0, motion_error)
+                raise DockError(' '.join(problems))
+            stall_positions = result.get('stall_positions', {})
+            if not abort_move and not level_check and any(
+                    abs(final[d.node] - stall_positions.get(d.side, targets[d.node])) >
+                    (d.tolerance if d.side in stall_positions else position_tolerance(d, origins, targets, command))
+                    for d in touched):
+                with self.lock:
+                    self.forget_reference(dock)
+                raise DockError('Position changed beyond tolerance between target and park.')
+            if down_hold is not None and not abort_move and not retained_hold:
+                result['end_handoff'] = {d.side: {'before_park': reached.get(d.side),
+                                                  'after_park': final[d.node]} for d in drives}
+                try:
+                    result['endpoint_skew_mm'] = check_dock_endpoint(dock, drives, final, targets)
+                    if any(d.flags & self.bench.STATUS_FAULTS for d in drives):
+                        raise DockError(f'Dock {dock} reported a drive fault during UP parking.')
+                except DockError:
+                    with self.lock:
+                        self.forget_reference(dock)
+                    raise
+        if queued_position_error is not None:
+            # Both directions brake and verify standstill after the timeout.
+            # UP can finish at park. DOWN must establish the powered hold.
+            if not result['parked'] or not result.get('reference_retained'):
+                raise queued_position_error
+            self.check()
+            check_ready()
+            if finish_powered:
+                if not valid_continuation(action, drives, final, targets):
+                    raise queued_position_error
+                queued_position_error.retry_from = final
+                raise queued_position_error
+            try:
+                result['endpoint_skew_mm'] = check_dock_endpoint(dock, drives, final, targets)
+            except DockError:
+                raise queued_position_error from None
+            self.check()
+            result.update(outcome='in position', feedback_recovery=str(queued_position_error))

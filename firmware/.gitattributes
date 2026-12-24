@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+*.uf2 binary
+*.dict binary
+*.woff binary

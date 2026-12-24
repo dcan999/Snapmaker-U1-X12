@@ -1,0 +1,155 @@
+.screen.stock-mode-fullscreen {
+  grid-template-rows: minmax(0,1fr);
+}
+
+.stock-mode-fullscreen>.workspace {
+  padding: 0;
+}
+
+.stock-mode-page {
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  color: #e2e8f0;
+}
+
+.stock-mode-page h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.2;
+}
+
+.stock-mode-page p {
+  margin: 0 2px;
+  color: #cbd5e1;
+  font-size: 14px;
+  line-height: 1.36;
+}
+
+.stock-mode-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.stock-mode-header button,.stock-mode-actions button {
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 1px solid #415477;
+  border-radius: 7px;
+  background: #182742;
+  color: #edf2ff;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.stock-mode-page button:disabled {
+  opacity: .48;
+}
+
+.stock-mode-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 14px;
+  background: #14223a;
+  border: 1px solid #344966;
+  border-radius: 9px;
+  min-height: 70px;
+}
+
+.stock-mode-status strong,.stock-mode-status span {
+  display: block;
+}
+
+.stock-mode-status strong {
+  font-size: 16px;
+}
+
+.stock-mode-status span {
+  font-size: 13px;
+  color: #b5c8e3;
+  margin-top: 3px;
+}
+
+.stock-mode-status .stock-mode-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 40px;
+  min-width: 78px;
+  flex-shrink: 0;
+  border: 1px solid #63748d;
+  border-radius: 23px;
+  background: #293851;
+  padding: 4px 7px 4px 10px;
+}
+
+.stock-mode-status .stock-mode-switch[aria-checked="true"] {
+  background: #235ce5;
+  border-color: #6b97ff;
+}
+
+.stock-mode-switch span {
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.stock-mode-switch i {
+  background: #eaf0ff;
+  border-radius: 50%;
+  width: 23px;
+  height: 23px;
+}
+
+.stock-mode-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  border: 1px solid #5e5271;
+  border-radius: 8px;
+  background: #211c33;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.stock-mode-confirm strong {
+  font-size: 15px;
+}
+
+.stock-mode-confirm label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.stock-mode-confirm input {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  accent-color: #4b7dff;
+}
+
+.stock-mode-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+}
+
+.stock-mode-actions button:last-child {
+  background: #235ce5;
+  border-color: #5d8aff;
+}
+
+.stock-mode-page .stock-mode-message {
+  color: #ffcc94;
+}

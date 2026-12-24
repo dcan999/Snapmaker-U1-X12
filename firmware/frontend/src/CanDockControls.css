@@ -1,0 +1,257 @@
+.can-dock-page {
+  box-sizing: border-box;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  height: 100%;
+  padding: 7px 9px;
+  overflow: auto;
+  background: #0a101c;
+  color: #e4ebfa;
+  font: 500 12px Inter,sans-serif;
+}
+
+.can-dock-header,.can-dock-row {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.can-dock-header {
+  min-height: 32px;
+  border-bottom: 1px solid #344868;
+  padding-bottom: 4px;
+}
+
+.can-dock-header h2 {
+  flex: 1;
+  font-size: 17px;
+  line-height: 1.05;
+  margin: 0 0 0 4px;
+}
+
+.can-dock-page button {
+  box-sizing: border-box;
+  min-height: 30px;
+  color: #e4ebfa;
+  background: #151f33;
+  border: 1px solid #3b5177;
+  border-radius: 6px;
+  font: 650 12px Inter,sans-serif;
+  padding: 3px 8px;
+}
+
+.can-dock-page button:disabled {
+  opacity: .48;
+}
+
+.can-dock-page button[aria-pressed="true"],.can-dock-page .can-dock-primary {
+  background: #163866;
+  border-color: #6394ed;
+  color: #fff;
+}
+
+.can-dock-page .can-dock-stop {
+  color: #ffd3dc;
+  background: #481d2c;
+  border-color: #b95170;
+}
+
+.can-dock-menu {
+  display: grid;
+  gap: 10px;
+  margin: 16px 8px;
+}
+
+.can-dock-menu button {
+  text-align: left;
+  padding: 12px;
+  min-height: 46px;
+  font-size: 15px;
+}
+
+.can-dock-pair,.can-dock-fields,.can-dock-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.can-dock-readout {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  flex: 1;
+  min-width: 0;
+  gap: 2px 4px;
+  padding: 4px 6px;
+  border: 1px solid #314569;
+  border-radius: 5px;
+  background: #14223a;
+}
+
+.can-dock-readout span {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.can-dock-readout small {
+  grid-column: 1/-1;
+  color: #aebdd6;
+  line-height: 1;
+  font-size: 10px;
+}
+
+.can-dock-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.can-dock-tabs button {
+  min-width: 53px;
+}
+
+.can-dock-field {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.can-dock-field span {
+  font-size: 10.5px;
+  color: #c9d6ee;
+  white-space: nowrap;
+}
+
+.can-dock-field .can-dock-field-value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 27px;
+  padding-block: 2px;
+}
+
+.can-dock-step-field {
+  flex: 0 0 252px;
+}
+
+.can-dock-steps {
+  display: flex;
+  gap: 3px;
+}
+
+.can-dock-steps button {
+  flex: 1;
+  min-width: 0;
+  min-height: 27px;
+  padding: 2px 1px;
+}
+
+.can-dock-check {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  min-height: 25px;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.can-dock-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: #5286df;
+}
+
+.can-dock-actions button {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 4px;
+}
+
+.can-dock-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #bfcee5;
+  padding: 4px 2px;
+}
+
+.can-dock-current {
+  padding-top: 0;
+  color: #edf4ff;
+  font-weight: 650;
+}
+
+.can-dock-status {
+  font-size: 11px;
+  line-height: 1.3;
+  color: #cedbfd;
+  overflow-wrap: anywhere;
+  min-height: 20px;
+  padding: 3px 2px;
+  border-top: 1px solid #344868;
+}
+
+.can-dock-status.can-dock-error {
+  color: #ffb4c3;
+}
+
+.can-dock-level {
+  gap: 8px;
+}
+
+.can-dock-level .can-dock-row {
+  justify-content: flex-start;
+  gap: 14px;
+}
+
+.can-dock-picker-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  padding: 10px;
+  background: #020614e8;
+}
+
+.can-dock-picker {
+  box-sizing: border-box;
+  width: min(440px,100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid #5574a7;
+  border-radius: 9px;
+  background: #122039;
+  color: #edf4ff;
+}
+
+.can-dock-picker-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.can-dock-picker-header h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.can-dock-picker-values {
+  display: grid;
+  grid-template-columns: repeat(6,minmax(0,1fr));
+  gap: 5px;
+}
+
+.can-dock-picker-values button {
+  min-height: 34px;
+  padding-inline: 2px;
+}

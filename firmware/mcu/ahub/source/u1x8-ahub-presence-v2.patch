@@ -1,0 +1,502 @@
+diff --git a/src/ahub.h b/src/ahub.h
+new file mode 100644
+index 00000000..d4148a4b
+--- /dev/null
++++ b/src/ahub.h
+@@ -0,0 +1,14 @@
++// Optional AHUB hooks. GPLv3; see COPYING.
++#ifndef __AHUB_H
++#define __AHUB_H
++#include "autoconf.h"
++#if CONFIG_AHUB_STARTUP
++void ahub_early_startup(void);
++void ahub_note_host_clock(void);
++void ahub_prepare_reset(void);
++#else
++static inline void ahub_early_startup(void) { }
++static inline void ahub_note_host_clock(void) { }
++static inline void ahub_prepare_reset(void) { }
++#endif
++#endif
+diff --git a/src/basecmd.c b/src/basecmd.c
+index d7b26e0f..2eb5250f 100644
+--- a/src/basecmd.c
++++ b/src/basecmd.c
+@@ -5,6 +5,7 @@
+ // This file may be distributed under the terms of the GNU GPLv3 license.
+ 
+ #include <string.h> // memset
++#include "ahub.h" // ahub_note_host_clock
+ #include "basecmd.h" // oid_lookup
+ #include "board/irq.h" // irq_save
+ #include "board/misc.h" // alloc_maxsize
+@@ -284,6 +285,7 @@ config_reset(uint32_t *args)
+ void
+ command_get_clock(uint32_t *args)
+ {
++    ahub_note_host_clock();
+     sendf("clock clock=%u", timer_read_time());
+ }
+ DECL_COMMAND_FLAGS(command_get_clock, HF_IN_SHUTDOWN, "get_clock");
+diff --git a/src/generic/armcm_reset.c b/src/generic/armcm_reset.c
+index fb9bf0b1..19db9d22 100644
+--- a/src/generic/armcm_reset.c
++++ b/src/generic/armcm_reset.c
+@@ -5,6 +5,7 @@
+ // This file may be distributed under the terms of the GNU GPLv3 license.
+ 
+ #include "armcm_reset.h" // try_request_canboot
++#include "ahub.h" // ahub_prepare_reset
+ #include "autoconf.h" // CONFIG_FLASH_APPLICATION_ADDRESS
+ #include "board/internal.h" // NVIC_SystemReset
+ #include "board/irq.h" // irq_disable
+@@ -44,6 +45,7 @@ try_request_canboot(void)
+ void
+ command_reset(uint32_t *args)
+ {
++    ahub_prepare_reset();
+     canboot_reset(CANBOOT_BYPASS);
+     NVIC_SystemReset();
+ }
+diff --git a/src/rp2040/Kconfig b/src/rp2040/Kconfig
+index ec8a1af3..d9595e73 100644
+--- a/src/rp2040/Kconfig
++++ b/src/rp2040/Kconfig
+@@ -2,6 +2,16 @@
+ 
+ if MACH_RP2040
+ 
++config AHUB_STARTUP
++    bool "U1X8 AHUB XIAO RP2040 startup"
++    depends on LOW_LEVEL_OPTIONS
++    default n
++    help
++        Original XIAO RP2040 only. Drives GPIO6/7/0/1 HIGH, then GPIO2
++        HIGH after at least 200ms. Cuts GPIO2 on MCU shutdown or missing
++        host clock queries. Keep all control wires disconnected for the
++        first flash and inspect actual pin levels before connecting AHUB.
++
+ config RP2040_SELECT
+     bool
+     default y
+diff --git a/src/rp2040/Makefile b/src/rp2040/Makefile
+index b82503a3..6b1936f0 100644
+--- a/src/rp2040/Makefile
++++ b/src/rp2040/Makefile
+@@ -10,6 +10,7 @@ CFLAGS += -Ilib/rp2040 -Ilib/rp2040/cmsis_include -Ilib/fast-hash -Ilib/can2040
+ 
+ # Add source files
+ src-y += rp2040/main.c rp2040/watchdog.c rp2040/gpio.c
++src-$(CONFIG_AHUB_STARTUP) += rp2040/ahub_startup.c
+ src-y += rp2040/adc.c rp2040/timer.c rp2040/bootrom.c
+ src-y += generic/armcm_boot.c generic/armcm_irq.c generic/armcm_reset.c
+ src-y += generic/timer_irq.c generic/crc16_ccitt.c
+diff --git a/src/rp2040/ahub_startup.c b/src/rp2040/ahub_startup.c
+new file mode 100644
+index 00000000..e1104b42
+--- /dev/null
++++ b/src/rp2040/ahub_startup.c
+@@ -0,0 +1,137 @@
++// U1X8 AHUB startup for the ORIGINAL Seeed XIAO RP2040.
++// GPIO6/7/0/1 = BOOT USB1/2/3/4; GPIO2 = active-high head power enable.
++// T4/T5/T6/T7 presence OUT = GPIO26/27/28/29 (XIAO D0/D1/D2/D3).
++// Native Klipper ADC commands configure these inputs only when requested.
++//
++// Copyright (C) 2026 U1-DD contributors
++// This file may be distributed under the terms of the GNU GPLv3 license.
++
++#include "ahub.h"
++#include "board/gpio.h"
++#include "board/misc.h"
++#include "command.h"
++#include "hardware/structs/resets.h"
++#include "hardware/structs/timer.h"
++#include "hardware/structs/watchdog.h"
++#include "board/internal.h"
++#include "sched.h"
++
++#define POWER_GPIO 2
++#define BOOT_DELAY_US 200000U
++#define CONNECT_TIMEOUT_US 120000000U
++#define HOST_TIMEOUT_US 5000000U
++#define REQUESTED_RESET_MAGIC 0xa17b2040U
++
++DECL_CONSTANT("AHUB_BENCH_REV", 1);
++DECL_CONSTANT("AHUB_POWER_GPIO", POWER_GPIO);
++DECL_CONSTANT("AHUB_BOOT1_GPIO", 6);
++DECL_CONSTANT("AHUB_BOOT2_GPIO", 7);
++DECL_CONSTANT("AHUB_BOOT3_GPIO", 0);
++DECL_CONSTANT("AHUB_BOOT4_GPIO", 1);
++DECL_CONSTANT("AHUB_BOOT_DELAY_MS", BOOT_DELAY_US / 1000);
++DECL_CONSTANT("AHUB_CONNECT_TIMEOUT_MS", CONNECT_TIMEOUT_US / 1000);
++DECL_CONSTANT("AHUB_HOST_TIMEOUT_MS", HOST_TIMEOUT_US / 1000);
++
++// Additive metadata; keep the legacy startup contract for installed hosts.
++DECL_CONSTANT("U1X8_AHUB_REV", 2);
++DECL_CONSTANT("U1X8_PRESENCE_ADC_REV", 1);
++DECL_CONSTANT("U1X8_T4_ADC_GPIO", 26);
++DECL_CONSTANT("U1X8_T5_ADC_GPIO", 27);
++DECL_CONSTANT("U1X8_T6_ADC_GPIO", 28);
++DECL_CONSTANT("U1X8_T7_ADC_GPIO", 29);
++
++static struct gpio_out power_pin;
++static uint8_t pin_ready, reset_inhibited, fault_latched;
++static uint8_t task_started, host_seen;
++static uint32_t task_start_clock, last_host_clock;
++
++// Called after RP2040 clock setup but BEFORE Klipper init and USB startup.
++// The hardware timer is reset again by Klipper's normal timer_init later.
++void
++ahub_early_startup(void)
++{
++    power_pin = gpio_out_setup(POWER_GPIO, 0);
++    pin_ready = 1;
++    gpio_out_setup(6, 1);
++    gpio_out_setup(7, 1);
++    gpio_out_setup(0, 1);
++    gpio_out_setup(1, 1);
++
++    // XIAO v1.3 schematic: GPIO11 = NeoPixel power regulator enable,
++    // GPIO12 = NeoPixel data. The small RGB LED channels are active-low.
++    gpio_out_setup(11, 0);
++    gpio_out_setup(12, 0);
++    gpio_out_setup(16, 1);
++    gpio_out_setup(17, 1);
++    gpio_out_setup(25, 1);
++
++    // Scratch0 is not one of the ROM watchdog reboot-vector registers.
++    // Permit a cold boot or an explicit Klipper 'reset' command; a hardware
++    // watchdog reset must not automatically re-enable head power.
++    uint32_t requested = watchdog_hw->scratch[0];
++    watchdog_hw->scratch[0] = 0;
++    reset_inhibited = !!watchdog_hw->reason
++        && requested != REQUESTED_RESET_MAGIC;
++    if (reset_inhibited)
++        return;
++
++    enable_pclock(RESETS_RESET_TIMER_BITS);
++    uint32_t start = timer_read_time();
++    uint32_t delay = timer_from_us(BOOT_DELAY_US);
++    while ((uint32_t)(timer_read_time() - start) < delay)
++        ;
++    gpio_out_write(power_pin, 1);
++}
++
++// Native Klipper clock queries are sent by the host approximately once/second.
++// This hook changes neither the command nor its response format.
++void
++ahub_note_host_clock(void)
++{
++    if (fault_latched)
++        return;
++    last_host_clock = timer_read_time();
++    host_seen = 1;
++}
++
++void
++ahub_prepare_reset(void)
++{
++    if (pin_ready)
++        gpio_out_write(power_pin, 0);
++    watchdog_hw->scratch[0] = REQUESTED_RESET_MAGIC;
++}
++
++void
++ahub_shutdown(void)
++{
++    fault_latched = 1;
++    if (pin_ready)
++        gpio_out_write(power_pin, 0);
++}
++DECL_SHUTDOWN(ahub_shutdown);
++
++// Klipper's periodic scheduler wakes task functions every 100 ms, so the
++// cutoff is detected within one such task period when the MCU is running.
++void
++ahub_guard_task(void)
++{
++    if (fault_latched || sched_is_shutdown())
++        return;
++    if (reset_inhibited)
++        shutdown("AHUB watchdog reset; USB power cycle required");
++    uint32_t now = timer_read_time();
++    if (!task_started) {
++        task_start_clock = now;
++        task_started = 1;
++    }
++    if (host_seen) {
++        if ((uint32_t)(now - last_host_clock)
++            >= timer_from_us(HOST_TIMEOUT_US))
++            shutdown("AHUB host clock timeout");
++    } else if ((uint32_t)(now - task_start_clock)
++               >= timer_from_us(CONNECT_TIMEOUT_US)) {
++        shutdown("AHUB initial host connection timeout");
++    }
++}
++DECL_TASK(ahub_guard_task);
+diff --git a/src/rp2040/main.c b/src/rp2040/main.c
+index e7b64e5f..eafe597c 100644
+--- a/src/rp2040/main.c
++++ b/src/rp2040/main.c
+@@ -5,6 +5,7 @@
+ // This file may be distributed under the terms of the GNU GPLv3 license.
+ 
+ #include <stdint.h> // uint32_t
++#include "ahub.h" // ahub_early_startup
+ #include "board/misc.h" // bootloader_request
+ #include "generic/armcm_reset.h" // try_request_canboot
+ #include "hardware/structs/clocks.h" // clock_hw_t
+@@ -167,5 +168,6 @@ armcm_main(void)
+ {
+     enable_ram_vectortable();
+     clock_setup();
++    ahub_early_startup();
+     sched_main();
+ }
+diff --git a/test/ahub/test_startup.py b/test/ahub/test_startup.py
+new file mode 100644
+index 00000000..f348e2ef
+--- /dev/null
++++ b/test/ahub/test_startup.py
+@@ -0,0 +1,241 @@
++#!/usr/bin/env python3
++"""Run the actual AHUB C module against a GPIO/timer/watchdog model.
++
++These tests verify firmware decisions, not electrical behavior on hardware.
++Usage: python3 test/ahub/test_startup.py (requires a native C compiler).
++"""
++import pathlib
++import subprocess
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++STUBS = {
++    'autoconf.h': '#define CONFIG_AHUB_STARTUP 1\n',
++    'board/gpio.h': '''#pragma once
++#include <stdint.h>
++struct gpio_out { uint32_t bit; };
++struct gpio_out gpio_out_setup(uint8_t, uint8_t);
++void gpio_out_write(struct gpio_out, uint8_t);
++''',
++    'board/misc.h': '''#pragma once
++#include <stdint.h>
++uint32_t timer_read_time(void);
++uint32_t timer_from_us(uint32_t);
++''',
++    'command.h': '''#pragma once
++#define DECL_CONSTANT(name, value)
++void model_shutdown(const char *) __attribute__((noreturn));
++#define shutdown(message) model_shutdown(message)
++''',
++    'hardware/structs/resets.h': '#define RESETS_RESET_TIMER_BITS 1\n',
++    'hardware/structs/timer.h': '',
++    'hardware/structs/watchdog.h': '''#pragma once
++#include <stdint.h>
++struct model_watchdog { uint32_t reason; uint32_t scratch[8]; };
++extern struct model_watchdog *watchdog_hw;
++''',
++    'board/internal.h': '''#pragma once
++#include <stdint.h>
++void enable_pclock(uint32_t);
++''',
++    'sched.h': '''#pragma once
++#include <stdint.h>
++#define DECL_TASK(function)
++#define DECL_SHUTDOWN(function)
++uint8_t sched_is_shutdown(void);
++''',
++}
++
++HARNESS = r'''
++#include <assert.h>
++#include <setjmp.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "hardware/structs/watchdog.h"
++struct model_watchdog wd;
++struct model_watchdog *watchdog_hw = &wd;
++static uint32_t ticks, step, levels, written, first_enable;
++static unsigned enable_count, event_count, model_is_shutdown;
++static uint8_t event_pins[128], event_vals[128];
++static const char *last_error;
++static jmp_buf fault_trap;
++
++#include "AHUB_SOURCE"
++
++uint32_t timer_from_us(uint32_t us) { return us * 12U; }
++uint32_t timer_read_time(void) {
++    uint32_t result = ticks;
++    ticks += step;
++    return result;
++}
++void enable_pclock(uint32_t mask) { assert(mask == RESETS_RESET_TIMER_BITS); }
++struct gpio_out gpio_out_setup(uint8_t pin, uint8_t value) {
++    assert(pin < 30);
++    struct gpio_out result = { 1U << pin };
++    gpio_out_write(result, value);
++    return result;
++}
++void gpio_out_write(struct gpio_out pin, uint8_t value) {
++    uint8_t number = (uint8_t)__builtin_ctz(pin.bit);
++    written |= pin.bit;
++    if (value) levels |= pin.bit; else levels &= ~pin.bit;
++    assert(event_count < 128);
++    event_pins[event_count] = number;
++    event_vals[event_count++] = value;
++    if (number == POWER_GPIO && value) {
++        if (!enable_count) first_enable = ticks;
++        enable_count++;
++    }
++}
++uint8_t sched_is_shutdown(void) { return model_is_shutdown; }
++void model_shutdown(const char *message) {
++    last_error = message;
++    model_is_shutdown = 1;
++    ahub_shutdown();
++    longjmp(fault_trap, 1);
++}
++static int run_guard(void) {
++    if (setjmp(fault_trap)) return 1;
++    ahub_guard_task();
++    return 0;
++}
++static void reset_model(uint32_t reason, uint32_t marker) {
++    memset(&wd, 0, sizeof(wd));
++    wd.reason = reason;
++    wd.scratch[0] = marker;
++    power_pin.bit = 0;
++    pin_ready = reset_inhibited = fault_latched = 0;
++    task_started = host_seen = 0;
++    task_start_clock = last_host_clock = 0;
++    ticks = levels = written = first_enable = 0;
++    step = 12000;  // One modeled millisecond per timer read.
++    enable_count = event_count = model_is_shutdown = 0;
++    last_error = NULL;
++}
++static void cold_boot(void) {
++    reset_model(0, 0);
++    ahub_early_startup();
++    step = ticks = 0;  // Normal Klipper timer_init resets the counter.
++}
++static void test_sequence(void) {
++    cold_boot();
++    uint32_t boot_mask = (1U<<6)|(1U<<7)|(1U<<0)|(1U<<1);
++    assert(event_pins[0] == POWER_GPIO && !event_vals[0]);
++    assert(event_pins[1] == 6 && event_vals[1]);
++    assert(event_pins[2] == 7 && event_vals[2]);
++    assert(event_pins[3] == 0 && event_vals[3]);
++    assert(event_pins[4] == 1 && event_vals[4]);
++    assert(enable_count == 1 && first_enable >= timer_from_us(200000));
++    assert((levels & boot_mask) == boot_mask);
++    assert(!(written & (15U << 26)));  // All four ADC pins untouched.
++    assert(!(levels & ((1U<<11)|(1U<<12))));
++    assert((levels & ((1U<<16)|(1U<<17)|(1U<<25)))
++           == ((1U<<16)|(1U<<17)|(1U<<25)));
++    puts("PASS: enable-off first; BOOT high; >=200ms; ADC pins untouched; RGB off");
++}
++static void test_timer_wrap(void) {
++    reset_model(0, 0);
++    uint32_t start = ticks = 0xffff0000U;
++    ahub_early_startup();
++    assert(enable_count == 1);
++    assert((uint32_t)(first_enable-start) >= timer_from_us(200000));
++    puts("PASS: startup timer rollover");
++}
++static void test_initial_timeout(void) {
++    cold_boot();
++    assert(!run_guard());
++    ticks = timer_from_us(120000000)-1;
++    assert(!run_guard());
++    ticks++;
++    assert(run_guard());
++    assert(strstr(last_error, "initial host"));
++    assert(!(levels & (1U<<POWER_GPIO)));
++    puts("PASS: initial host deadline and power cutoff");
++}
++static void test_heartbeat(void) {
++    cold_boot();
++    assert(!run_guard());
++    for (unsigned i=0; i<20; i++) {
++        ticks += timer_from_us(1000000);
++        ahub_note_host_clock();
++        assert(!run_guard());
++    }
++    ticks = last_host_clock + timer_from_us(5000000)-1;
++    assert(!run_guard());
++    ticks++;
++    assert(run_guard());
++    assert(strstr(last_error, "host clock"));
++    assert(!(levels & (1U<<POWER_GPIO)));
++    unsigned old_count = enable_count;
++    ahub_note_host_clock();
++    assert(!run_guard());
++    assert(enable_count == old_count && !(levels & (1U<<POWER_GPIO)));
++    puts("PASS: normal heartbeat; timeout; no automatic restart after fault");
++}
++static void test_heartbeat_wrap(void) {
++    cold_boot();
++    ticks = 0xffff0000U;
++    ahub_note_host_clock();
++    ticks += timer_from_us(5000000);
++    assert(run_guard());
++    assert(!(levels & (1U<<POWER_GPIO)));
++    puts("PASS: host timeout across timer rollover");
++}
++static void test_emergency_stop(void) {
++    cold_boot();
++    ahub_shutdown();
++    assert(!(levels & (1U<<POWER_GPIO)));
++    ahub_note_host_clock();
++    assert(!run_guard());
++    assert(enable_count == 1 && !(levels & (1U<<POWER_GPIO)));
++    puts("PASS: MCU shutdown latches power off");
++}
++static void test_watchdog_reset(void) {
++    for (unsigned reason=1; reason<=3; reason++) {
++        reset_model(reason, 0);
++        ahub_early_startup();
++        assert(!enable_count && !(levels & (1U<<POWER_GPIO)));
++        assert(run_guard());
++        assert(strstr(last_error, "USB power cycle"));
++    }
++    puts("PASS: unexpected watchdog resets never enable power");
++}
++static void test_commanded_reset(void) {
++    cold_boot();
++    ahub_prepare_reset();
++    assert(wd.scratch[0] == REQUESTED_RESET_MAGIC);
++    assert(!(levels & (1U<<POWER_GPIO)));
++    reset_model(1, REQUESTED_RESET_MAGIC);
++    ahub_early_startup();
++    assert(enable_count == 1 && wd.scratch[0] == 0);
++    puts("PASS: explicit Klipper reset permits a fresh startup sequence");
++}
++int main(void) {
++    test_sequence(); test_timer_wrap(); test_initial_timeout();
++    test_heartbeat(); test_heartbeat_wrap(); test_emergency_stop();
++    test_watchdog_reset(); test_commanded_reset();
++    return 0;
++}
++'''
++
++
++def main():
++    with tempfile.TemporaryDirectory(prefix='ahub-test-') as name:
++        folder = pathlib.Path(name)
++        for path, contents in STUBS.items():
++            target = folder / path
++            target.parent.mkdir(parents=True, exist_ok=True)
++            target.write_text(contents)
++        source = ROOT / 'src/rp2040/ahub_startup.c'
++        harness = folder / 'test.c'
++        harness.write_text(HARNESS.replace('AHUB_SOURCE', str(source)))
++        binary = folder / 'test'
++        subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra',
++                        '-Werror', '-I'+str(folder), '-I'+str(ROOT/'src'),
++                        str(harness), '-o', str(binary)], check=True)
++        subprocess.run([str(binary)], check=True)
++
++
++if __name__ == '__main__':
++    main()

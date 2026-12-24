@@ -1,0 +1,12 @@
+{
+  "description": "A compact Snapmaker U1 touchscreen with three dock rows and twelve temperature/filament slots; Dock 3 pickup remains disabled.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  },
+  "title": "U1X12 v1.3.25 \u2014 Dock Power",
+  "language": "en"
+}

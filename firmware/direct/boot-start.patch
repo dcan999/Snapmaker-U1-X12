@@ -1,0 +1,18 @@
+--- a/reference/boot/boot-start.py
++++ b/reference/boot/boot-start.py
+@@ -130,4 +130,15 @@
+             if clock.monotonic()>=deadline:raise RuntimeError('Timed out waiting for /userdata UI files: '+', '.join(missing))
+             emit('WAIT_FILES',', '.join(missing));clock.sleep(1)
++        # X12 direct RC2. Reuse the late boot path on overlay-based U1s.
++        if not manual and not disabled():
++            try:
++                endpoint = '/run/u1x12-direct/job.sock'
++                if not any(row.endswith(' '+endpoint) and row.split()[3]=='00010000'
++                           for row in Path('/proc/net/unix').read_text().splitlines()):
++                    logger.info('Starting X12 listener for boot %s',boot_id)
++                    subprocess.run(['/bin/sh','/etc/init.d/S98x12direct','start'],
++                                   stdin=subprocess.DEVNULL,timeout=5,check=True)
++            except (OSError,subprocess.SubprocessError):
++                logger.exception('X12 startup failed')
+         verify(root,enabled)
+         current,_,_=command(root,['status'],runner)

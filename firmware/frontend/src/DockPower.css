@@ -1,0 +1,20 @@
+.screen.dock-power-fullscreen { grid-template-rows: minmax(0, 1fr); }
+.dock-power-fullscreen > .workspace { padding: 0; }
+.dock-power-page { display: grid; grid-template-rows: 46px minmax(0, 1fr) 43px; height: 320px; background: #070a10; }
+.dock-power-header, .dock-power-footer { display: flex; align-items: center; gap: 10px; padding: 0 8px; background: #0d121c; }
+.dock-power-header { border-bottom: 1px solid #263247; }
+.dock-power-header h1 { font-size: 16px; font-weight: 700; }
+.dock-power-header button, .dock-power-footer button { flex: 0 0 auto; min-height: 36px; padding: 0 10px; border: 1px solid #334155; border-radius: 6px; background: #172033; color: #f8fafc; font-size: 12px; font-weight: 650; }
+.dock-power-footer button:disabled { opacity: .48; }
+.dock-power-state { margin-left: auto; color: #fbbf24; font-size: 11px; font-weight: 600; }
+.dock-power-state[data-state='live'] { color: #4ade80; }
+.dock-power-page table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: center; }
+.dock-power-page th, .dock-power-page td { padding: 0 5px; border-bottom: 1px solid #202b3d; white-space: nowrap; }
+.dock-power-page th { font-size: 11px; font-weight: 600; color: #cbd5e1; }
+.dock-power-page thead { background: #172033; }
+.dock-power-page th:first-child { width: 123px; padding-left: 9px; text-align: left; }
+.dock-power-page tbody tr:nth-child(even) { background: #101722; }
+.dock-power-page tbody tr:nth-child(-n+3) td { color: #93c5fd; font-weight: 700; }
+.dock-power-page td { color: #e2e8f0; font: 400 11px 'Space Mono', monospace; }
+.dock-power-footer { justify-content: space-between; color: #cbd5e1; font-size: 11px; }
+.dock-power-footer span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

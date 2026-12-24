@@ -1,0 +1,36 @@
+# U1-DD XIAO RP2040 AHUB controller
+# A0-A3 / GPIO26-29 remain reserved for presence sensors.
+[mcu ahub]
+serial: <LOCAL_DEVICE_REQUIRED>
+restart_method: command
+
+[output_pin ahub_boot1]
+pin: ahub:gpio6
+value: 1
+shutdown_value: 1
+
+[output_pin ahub_boot2]
+pin: ahub:gpio7
+value: 1
+shutdown_value: 1
+
+[output_pin ahub_boot3]
+pin: ahub:gpio0
+value: 1
+shutdown_value: 1
+
+[output_pin ahub_boot4]
+pin: ahub:gpio1
+value: 1
+shutdown_value: 1
+
+[output_pin ahub_power_enable]
+pin: ahub:gpio2
+value: 1
+shutdown_value: 0
+
+# First Dock 2 head (screen T5).
+[mcu aux0]
+serial: <LOCAL_DEVICE_REQUIRED>
+restart_method: command
+

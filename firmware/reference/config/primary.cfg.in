@@ -1,0 +1,19 @@
+# These sections depend on the AHUB and PITB definitions in the base configuration.
+
+[u1x12_hardware ahub]
+enabled: True
+sections:
+    output_pin ahub_boot1
+    output_pin ahub_boot2
+    output_pin ahub_boot3
+    output_pin ahub_boot4
+    output_pin ahub_power_enable
+    u1x8_presence
+
+[u1x12_hardware pitb]
+enabled: True
+sections:
+    manual_stepper pitb_m0
+    manual_stepper pitb_m1
+    tmc5160 manual_stepper pitb_m0
+    tmc5160 manual_stepper pitb_m1

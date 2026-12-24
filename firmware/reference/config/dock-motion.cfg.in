@@ -1,0 +1,8 @@
+[u1x12_dock_motion]
+test_current: 0.8
+travel_max: 380
+home_speed: 20
+home_accel: 100
+max_skew: 2
+motor_model: 42BYGH2265-A-26DNT MSY-0835-250627
+calibration_path: /userdata/u1x12-dock2-motion-v0.1.1/calibration/dock2.json

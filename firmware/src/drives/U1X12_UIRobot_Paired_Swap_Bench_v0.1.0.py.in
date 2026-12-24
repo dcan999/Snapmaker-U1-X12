@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Run one full swap on the two secured, unloaded U1-X12 bench motors."""
+
+import argparse
+import fcntl
+import importlib.util
+from pathlib import Path
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+
+PAIR_SETUP_FILE = 'U1X12_UIRobot_Pair_Setup_v0.1.0.py'
+EXPECTED_SERIALS = {6: @@drive_6@@, 5: @@drive_5@@}
+MOTOR_ON = 0x04
+
+
+class SwapError(RuntimeError):
+    pass
+
+
+def load_pair_setup():
+    path = Path(__file__).resolve().with_name(PAIR_SETUP_FILE)
+    spec = importlib.util.spec_from_file_location('uirobot_pair_setup', path)
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    return setup
+
+
+class Drive:
+    def __init__(self, setup, bench, bus, node):
+        self.setup = setup
+        self.bench = bench
+        self.bus = bus
+        self.node = node
+        setup.select_node(bench, node)
+        self.request_base = bench.REQUEST_BASE
+        self.reply_base = bench.REPLY_BASE
+
+    def call(self, operation, *args, **kwargs):
+        self.setup.select_node(self.bench, self.node)
+        try:
+            return operation(self.bus, *args, **kwargs)
+        except self.bench.BenchError as exc:
+            detail = str(exc).replace('No node 5 reply', f'No node {self.node} reply', 1)
+            raise SwapError(f'Drive {self.node}: {detail}') from None
+
+    def exchange(self, *args, **kwargs):
+        return self.call(self.bench.exchange, *args, **kwargs)
+
+    def parameter(self, command, index):
+        return self.call(self.bench.parameter, command, index)
+
+    def sample(self):
+        status = self.exchange(0x11, (8,), b'\x00', prefix=b'\x00')
+        flags = status[2]
+        if flags & self.bench.STATUS_FAULTS:
+            raise SwapError(f'Node {self.node} motion fault. Flags=0x{flags:02X}.')
+        if not (status[1] & MOTOR_ON):
+            raise SwapError(f'Node {self.node} motor output turned off')
+        data = self.exchange(0x11, (8,), b'\x01', prefix=b'\x01')
+        speed = int.from_bytes(data[1:4], 'little', signed=True)
+        position = int.from_bytes(data[4:8], 'little', signed=True)
+        return flags, speed, position
+
+
+def verify_pair(setup, bench, bus):
+    for node, expected_serial in EXPECTED_SERIALS.items():
+        serial = setup.read_address(bench, bus, node)
+        if serial != expected_serial:
+            raise SwapError(f'Node {node} expected serial {expected_serial}, read {serial}')
+    drives = [Drive(setup, bench, bus, node) for node in sorted(EXPECTED_SERIALS)]
+    for drive in drives:
+        if drive.parameter(0x06, 15) != 1:
+            raise SwapError(f'Node {drive.node} internal brake control is disabled')
+    return drives
+
+
+def read_profile(drive, down_cw):
+    bench = drive.bench
+    if drive.parameter(0x06, 6) != 1:
+        raise SwapError(f'Node {drive.node} closed-loop mode is disabled')
+    positive_direction = drive.parameter(0x06, 1)  # 0 = CW, 1 = CCW.
+    rate_mode = drive.parameter(0x06, 4)
+    microsteps = drive.parameter(0x10, 0)
+    if positive_direction not in (0, 1) or rate_mode not in (0, 1):
+        raise SwapError(f'Node {drive.node} unexpected IC[1]={positive_direction}, IC[4]={rate_mode}')
+    if microsteps not in (1, 2, 4, 8, 16, 32, 64, 128):
+        raise SwapError(f'Node {drive.node} unsupported microstep setting {microsteps}')
+    drive.call(bench.stationary)
+    drive.pulses_per_rev = bench.FULL_STEPS_PER_REV * microsteps
+    drive.tolerance = microsteps
+    pulses_per_mm = drive.pulses_per_rev / bench.MM_PER_REV
+    drive.speed = round(bench.SPEED_MM_S * pulses_per_mm)
+    drive.ramp = (round(bench.ACCEL_MM_S2 * pulses_per_mm) if rate_mode == 0
+                  else round(1000 * bench.SPEED_MM_S / bench.ACCEL_MM_S2))
+    direction = 0 if drive.node == down_cw else 1
+    sign = 1 if positive_direction == direction else -1
+    drive.down_delta = sign * round(bench.TRAVEL_MM * pulses_per_mm)
+    print(f'Node {drive.node} DOWN {"CW" if direction == 0 else "CCW"}, '
+          f'{drive.down_delta:+d} pulses. {drive.pulses_per_rev} pulses/rev.', flush=True)
+
+
+def enable_and_release(drives):
+    for drive in drives:
+        bench = drive.bench
+        if not drive.call(bench.output_state):
+            drive.call(bench.set_output, enabled=True)
+        drive.call(bench.stationary)
+
+    for drive in drives:
+        bench = drive.bench
+        brake_state = drive.parameter(0x10, 5)
+        if brake_state == 1:
+            drive.call(bench.brake, engaged=False)
+        elif brake_state != 0:
+            raise SwapError(f'Node {drive.node} unexpected brake state {brake_state}')
+        flags, speed, drive.up = drive.sample()
+        if not (flags & bench.STOPPED) or speed != 0:
+            raise SwapError(f'Node {drive.node} moved during brake release')
+        drive.down = drive.up + drive.down_delta
+        if not -(1 << 31) <= drive.down < (1 << 31):
+            raise SwapError(f'Node {drive.node} DOWN target exceeds controller range')
+        for command, value in ((0x1B, 0), (0x19, drive.ramp), (0x1A, drive.ramp)):
+            payload = struct.pack('<I', value)
+            drive.exchange(command, (4,), payload, prefix=payload)
+    print('Both brakes released and both motor outputs enabled.', flush=True)
+
+
+def stage_move(drive, previous, target):
+    current = drive.call(drive.bench.position_near, previous, drive.tolerance)
+    if drive.call(drive.bench.output_state) != 1:
+        raise SwapError(f'Node {drive.node} motor output must be on before staging motion')
+    for command, index, value in ((0x1F, 3, target - current), (0x1E, 2, drive.speed)):
+        payload = struct.pack('<i', value)
+        drive.exchange(command, (5,), payload, reply_command=0x2E,
+                       prefix=bytes([index]) + payload)
+
+
+def begin_pair(bench, bus, drives):
+    pending = {drive.reply_base | 0x16: drive.node for drive in drives}
+    errors = {drive.reply_base | bench.DRIVE_ERROR: drive.node for drive in drives}
+    filters = b''.join(struct.pack('=II', key, bench.REPLY_MASK) for key in (*pending, *errors))
+    bus.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
+    bus.settimeout(bench.CAN_TIMEOUT_S)
+    started = time.monotonic()
+    for drive in drives:
+        bus.send(bench.FRAME.pack(drive.request_base | 0x16, 0, b''))
+
+    deadline = started + bench.CAN_TIMEOUT_S
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SwapError(f'Begin acknowledgment missing from nodes {list(pending.values())}')
+        bus.settimeout(remaining)
+        try:
+            packet = bus.recv(bench.FRAME.size)
+        except socket.timeout:
+            raise SwapError(f'Begin acknowledgment missing from nodes {list(pending.values())}') from None
+        if len(packet) != bench.FRAME.size:
+            raise SwapError('Invalid CAN frame while waiting for begin acknowledgments')
+        can_id, dlc, payload = bench.FRAME.unpack(packet)
+        key = can_id & bench.REPLY_MASK
+        if key in errors:
+            raise SwapError(f'Node {errors[key]} rejected begin motion: {payload[:dlc].hex()}')
+        if key in pending:
+            if dlc not in (0, 4):
+                raise SwapError(f'Node {pending[key]} invalid begin acknowledgment length {dlc}')
+            del pending[key]
+    return started
+
+
+def in_position(drive, sample, target):
+    flags, speed, position = sample
+    return bool(flags & drive.bench.STOPPED) and speed == 0 and abs(position - target) <= drive.tolerance
+
+
+def run_leg(bench, bus, drives, down):
+    label = 'DOWN' if down else 'UP'
+    targets = [drive.down if down else drive.up for drive in drives]
+    requested = time.monotonic()
+    for drive, target in zip(drives, targets):
+        stage_move(drive, drive.up if down else drive.down, target)
+
+    started = begin_pair(bench, bus, drives)
+    peak_speeds = {drive.node: 0 for drive in drives}
+    while True:
+        samples = [drive.sample() for drive in drives]
+        for drive, sample in zip(drives, samples):
+            peak_speeds[drive.node] = max(peak_speeds[drive.node], abs(sample[1]))
+        if all(in_position(drive, sample, target) for drive, sample, target in zip(drives, samples, targets)):
+            break
+        if time.monotonic() - started >= bench.MOVE_TIMEOUT_S:
+            details = ', '.join(f'node {drive.node}: {sample[2]} of {target} pulses at {sample[1]} pulses/s'
+                                for drive, sample, target in zip(drives, samples, targets))
+            raise SwapError(f'{label} endpoint timeout. {details}')
+        time.sleep(bench.POLL_S)
+
+    ended = time.monotonic()
+    for drive, sample, target in zip(drives, samples, targets):
+        peak_rpm = 60 * peak_speeds[drive.node] / drive.pulses_per_rev
+        print(f'{label} node {drive.node} at {sample[2]} pulses, error {sample[2] - target:+d}, '
+              f'peak reported {peak_rpm:.0f} RPM.', flush=True)
+    print(f'{label} both stopped and in position after {ended - requested:.3f} s '
+          f'({ended - started:.3f} s from start frames).', flush=True)
+    return requested, ended
+
+
+def hold_at_down(bench, drives, down_reached):
+    deadline = down_reached + bench.DWELL_S
+    print(f'DOWN hold {bench.DWELL_S:.1f} s with both brakes released.', flush=True)
+    while True:
+        for drive in drives:
+            sample = drive.sample()
+            if not in_position(drive, sample, drive.down):
+                raise SwapError(f'Node {drive.node} left DOWN hold. Position {sample[2]}, '
+                                f'target {drive.down}, speed {sample[1]}.')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(bench.POLL_S, remaining))
+
+
+def park_pair(bench, bus, drives, *, abort=False):
+    problems = []
+    if abort:
+        bus.settimeout(bench.CAN_TIMEOUT_S)
+        for drive in drives:
+            try:
+                stop_frame = (drive.request_base & ~0x80) | 0x17
+                bus.send(bench.FRAME.pack(stop_frame, 0, b''))
+            except OSError as exc:
+                problems.append(f'Node {drive.node} STOP send failed: {exc}')
+
+    deadline = time.monotonic() + 2.0
+    for drive in drives:
+        try:
+            if abort:
+                while True:
+                    flags, speed, _ = drive.call(bench.motion_sample)
+                    if flags & bench.STOPPED and speed == 0:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise SwapError('Standstill could not be verified after STOP')
+                    time.sleep(bench.POLL_S)
+            drive.call(bench.park)
+        except (SwapError, OSError) as exc:
+            problems.append(f'Node {drive.node} park unverified: {exc}')
+        else:
+            print(f'Node {drive.node} parked. Brake engaged and motor output off.', flush=True)
+    if problems:
+        raise SwapError(' '.join(problems))
+
+
+def test_swap(bench, bus, drives, down_cw):
+    print(f'{bench.TRAVEL_MM} mm equivalent each way at {bench.SPEED_MM_S} mm/s, '
+          f'{bench.ACCEL_MM_S2} mm/s^2 accel/decel. Directions viewed at the shaft end.', flush=True)
+    for drive in drives:
+        read_profile(drive, down_cw)
+
+    try:
+        enable_and_release(drives)
+        started, down_reached = run_leg(bench, bus, drives, down=True)
+        hold_at_down(bench, drives, down_reached)
+        _, ended = run_leg(bench, bus, drives, down=False)
+        for drive in drives:
+            if drive.parameter(0x10, 5) != 0 or drive.call(bench.output_state) != 1:
+                raise SwapError(f'Node {drive.node} did not remain in powered hold')
+    except (SwapError, OSError, KeyboardInterrupt):
+        try:
+            park_pair(bench, bus, drives, abort=True)
+        except (SwapError, OSError) as exc:
+            print(f'Abort cleanup: {exc}', file=sys.stderr, flush=True)
+        raise
+
+    print(f'PASS. Paired swap from DOWN request to UP ready in {ended - started:.3f} s. '
+          'Both brakes remain released and both outputs remain enabled.', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest='action', required=True)
+    run = actions.add_parser('run', help='Release once, run the swap, and stay in powered hold')
+    run.add_argument('--down-cw', type=int, choices=(5, 6), default=6,
+                     help='Node that turns clockwise on DOWN, viewed from its shaft end (default 6)')
+    actions.add_parser('park', help='At standstill, engage both brakes and turn motor output off')
+    args = parser.parse_args()
+    setup = load_pair_setup()
+    bench = setup.load_bench()
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, bench.interrupted)
+    with open('/tmp/u1x12-uirobot-swap-bench.lock', 'a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        iface = bench.ucan_interface()
+        print(f'UCAN {iface} at {bench.CAN_BITRATE} bit/s.', flush=True)
+        with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
+            bus.bind((iface,))
+            drives = verify_pair(setup, bench, bus)
+            if args.action == 'run':
+                test_swap(bench, bus, drives, args.down_cw)
+            else:
+                park_pair(bench, bus, drives)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
+        raise SystemExit(f'FAIL. {str(exc) or "Interrupted"}') from None

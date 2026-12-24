@@ -1,0 +1,6 @@
+/* Printer packaging: remove the desktop measurement controls and present
+   the supplied 480x320 screen at one CSS pixel per LCD pixel. */
+.preview-controls { display: none; }
+.device-shell { min-height: 320px; height: 320px; gap: 0; }
+.screen-stage { width: 480px !important; height: 320px !important; transition: none; }
+.screen { transform: none !important; transition: none; }

@@ -1,0 +1,80 @@
+# AUX measurement coils. A stock coil still creates the shared probe.
+[inductance_coil extruder4]
+pin: aux0:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder5]
+pin: aux1:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder6]
+pin: aux2:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder7]
+pin: aux3:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder8]
+pin: aux4:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder9]
+pin: aux5:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder10]
+pin: aux6:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000
+
+[inductance_coil extruder11]
+pin: aux7:PA0
+z_offset: 0
+freq_cal_mode: 1
+capture_over_cnt: 200
+cal_window_size: 5
+cal_time_out: 2
+max_freq: 1650000
+min_freq: 1200000

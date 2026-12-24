@@ -1,0 +1,199 @@
+Prime10 v0.1.2 demo settings (archived)
+
+OFFLINE ONLY. Do not send this demo to a printer. Direct RC3 treats the
+"PREVIEW ONLY" comment below as a request to run a real print.
+
+These fields reproduce the original 70-change demo. The converter checks
+the SHA-256 of its input and rejects other exports. Use a separate preset
+for offline comparisons. The BEGIN and END labels delimit the three Orca
+machine G-code fields. They are not part of the fields.
+
+The demo used 12 rigid PLA filaments, 0.4 mm nozzles, a 30 mm³ prime
+volume, relative extrusion, a 10 mm toolchange retract and zero extra
+restart. It started and finished on T1 with "Prime all printing extruders"
+off. Each tool needed a recorded 10 mm retract before the print.
+
+The export primes T1 before the front line and recovers 10 mm after each
+change. With 1.5 mm already retracted at PRINT_END, the end macro retracts
+the remaining 8.5 mm.
+
+===== BEGIN Machine start G-code =====
+; X12 PRIME10 PREVIEW ONLY
+;===== date: 20251222 =====================
+
+;SIDECAR:REQUEST=1
+PRINT_START
+DEFECT_DETECTION_START
+SET_PRINT_STATS_INFO TOTAL_LAYER={total_layer_count}
+SET_PRINT_STATS_INFO CURRENT_LAYER=0
+TIMELAPSE_START
+M140 S{bed_temperature_initial_layer_single}
+M104 T{initial_extruder} S140
+M204 S10000
+
+G28 X Y
+;===== 床面异物检测 ========
+T{initial_extruder}
+G90
+DEFECT_DETECTION_DETECT_BED
+;===== 取放头检测 =================
+SM_PRINT_CHECK_SWITCH_EXTRUDER
+
+;===== 自动进料 & 挤出流量 & 预挤出 ======================
+SM_PRINT_EXTRUDER_PREHEAT EXTRUDER=1 TEMP=140
+SM_PRINT_AUTO_FEED EXTRUDER=0
+SM_PRINT_FLOW_CALIBRATE EXTRUDER=0
+SM_PRINT_EXTRUDER_PREHEAT EXTRUDER=2 TEMP=140
+SM_PRINT_AUTO_FEED EXTRUDER=1
+SM_PRINT_FLOW_CALIBRATE EXTRUDER=1
+SM_PRINT_EXTRUDER_PREHEAT EXTRUDER=3 TEMP=140
+SM_PRINT_AUTO_FEED EXTRUDER=2
+SM_PRINT_FLOW_CALIBRATE EXTRUDER=2
+SM_PRINT_AUTO_FEED EXTRUDER=3
+SM_PRINT_FLOW_CALIBRATE EXTRUDER=3
+M104 S0 T0 A0
+M104 S0 T1 A0
+M104 S0 T2 A0
+M104 S0 T3 A0
+M104 T{initial_extruder} S{nozzle_temperature[initial_extruder] - 90}
+
+;===== 粗回零 =================
+T{initial_extruder}
+M106 S255
+M106 P2 S0
+MOVE_TO_DISCARD_FILAMENT_POSITION
+M109 T{initial_extruder} S{nozzle_temperature[initial_extruder] - 90}
+ROUGHLY_CLEAN_NOZZLE_WITH_DISCARD
+MOVE_TO_XY_IDLE_POSITION_EXTRUDER
+G28 Z I140 J140
+
+;===== 检测钢板 =================
+DETECT_BED_PLATE
+
+;===== 深度清洁喷嘴 =================
+G90
+G0 Z5 F10000
+MOVE_TO_DISCARD_FILAMENT_POSITION
+M109 S{nozzle_temperature[initial_extruder] - 50}
+ROUGHLY_CLEAN_NOZZLE
+MOVE_TO_XY_IDLE_POSITION_EXTRUDER
+FINELY_CLEAN_NOZZLE_STAGE_1
+M104 S{nozzle_temperature[initial_extruder] - 90}
+G0 Z5 F10000
+MOVE_TO_DISCARD_FILAMENT_POSITION
+ROUGHLY_CLEAN_NOZZLE
+MOVE_TO_XY_IDLE_POSITION_EXTRUDER
+FINELY_CLEAN_NOZZLE_STAGE_2
+
+;===== 精回零 =================
+M106 S255
+M109 S{nozzle_temperature[initial_extruder] - 90}
+M190 S{bed_temperature_initial_layer_single}
+M107 P2
+G90
+G0 Z5 F10000
+G28 Z
+
+;===== 热床调平 =================
+BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5
+
+;===== 画起始线 =================
+G90
+G1 Z1.5
+G0 X10 Y3 Z2 F18000
+M109 S{nozzle_temperature_initial_layer[initial_extruder]}
+G1 Z0.2
+M83
+G1 E10 F1800
+G1 X110 E15 F360
+G1 Z1.5
+
+G90
+M106 S0
+; T1 recovered explicitly before front purge. Seed the other 11 heads.
+{e_retracted[0] = 0.0}
+{e_retracted[1] = 10.0}
+{e_retracted[2] = 10.0}
+{e_retracted[3] = 10.0}
+{e_retracted[4] = 10.0}
+{e_retracted[5] = 10.0}
+{e_retracted[6] = 10.0}
+{e_retracted[7] = 10.0}
+{e_retracted[8] = 10.0}
+{e_retracted[9] = 10.0}
+{e_retracted[10] = 10.0}
+{e_retracted[11] = 10.0}
+===== END Machine start G-code =====
+
+===== BEGIN Change filament G-code =====
+;===== date: 20251213=====================
+; Change Tool[previous_extruder] -> Tool[next_extruder] (layer [layer_num])
+{
+local max_speed_toolchange = 350.0;
+local wait_for_extruder_temp = true;
+position[2] = position[2] + 2.0;
+local speed_toolchange = max_speed_toolchange;
+if travel_speed < max_speed_toolchange then
+      speed_toolchange = travel_speed;
+endif
+"G91
+G1 Z1.5 F1800
+G90
+";
+"G1 F" + (speed_toolchange * 60) + "
+";
+if wait_for_extruder_temp and not((layer_num < 0) and (next_extruder == initial_tool)) then
+      "
+";
+      "; " + layer_num + "
+";
+      if layer_num == 0 then
+            "M109 S" + first_layer_temperature[next_extruder] + " T" + next_extruder + "
+";
+      else
+            "M109 S" + temperature[next_extruder] + " T" + next_extruder + "
+";
+      endif
+endif
+"M400" + "
+";
+"T" + next_extruder + "
+";
+if filament_type[next_extruder] == "PVA" then
+"SET_VELOCITY_LIMIT ACCEL=3000
+";
+else
+endif
+
+"G90
+";
+}
+===== END Change filament G-code =====
+
+===== BEGIN Machine end G-code =====
+;===== date: 20260605 =====================
+; layer [layer_num]
+; max_layer_z [max_layer_z]
+; print_sequence [print_sequence]
+
+{if print_sequence == "by object"}
+{
+local move_z = max_print_height;
+
+if max_layer_z < ((max_print_height - z_offset) - 2) then
+    move_z = z_offset + min(((max_layer_z - z_offset) + 2), max_print_height);
+endif
+}
+
+G91
+G1 X2 Y2 Z1 F24000
+G90
+G1 Z{move_z} F600
+{endif}
+
+PRINT_END X12_PRIME10=1 X12_RETRACTED={e_retracted[0]}
+TIMELAPSE_STOP
+
+; U1 nozzle flow metadata, in logical filament order
+; filament_volume_type = {(nozzle_volume_type[filament_map[0]-1] == 1 ? "high_flow" : "standard")}{if size(filament_type) > 1},{(nozzle_volume_type[filament_map[1]-1] == 1 ? "high_flow" : "standard")}{endif}{if size(filament_type) > 2},{(nozzle_volume_type[filament_map[2]-1] == 1 ? "high_flow" : "standard")}{endif}{if size(filament_type) > 3},{(nozzle_volume_type[filament_map[3]-1] == 1 ? "high_flow" : "standard")}{endif}
+===== END Machine end G-code =====

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Dedicated X12 listener. No print requests are generated here.
+case "$1" in
+  start)
+    /usr/bin/python3 -I /userdata/x12-direct/broker.py </dev/null >>/userdata/x12-direct/service.log 2>&1 &
+    ;;
+  *) exit 0 ;;
+esac

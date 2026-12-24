@@ -1,0 +1,5 @@
+[u1x12_filament]
+# Trial value inherited from the native 70 mm load stage; qualify per nozzle/material.
+transition_clear_mm: 70
+cooling_max_mm: 240
+cooling_timeout: 180

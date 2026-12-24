@@ -1,0 +1,831 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Attended commissioning for the existing U1-X12 split-hub build."""
+import json, math, os, re, tempfile, threading, time
+from pathlib import Path
+from statistics import mean
+from uuid import uuid4
+from contextlib import contextmanager
+
+ROOT = Path('/userdata/u1x12-setup-v1')
+API = '/api/u1x12/commission'
+NATIVE = tuple(range(4, 12))
+TOOLS = tuple(range(5, 13))
+PINS = {f'{hub}:gpio{i}' for hub in ('ahub','AHub2') for i in range(26,30)}
+LOCK = threading.Lock()
+SESSION = {}
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def read(name):
+    try:
+        return json.loads((ROOT/name).read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def write(name, value):
+    with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False) as f:
+        try:
+            json.dump(value, f, indent=2, allow_nan=False, sort_keys=True)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            os.fsync(f.fileno())
+            os.replace(f.name, ROOT/name)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def query(names):
+    from dock2_swap import request
+    return request('/printer/objects/query?' + names, timeout=.65)['status']
+
+
+def read_id(path):
+    target = Path(path).resolve(strict=True)
+    need(re.fullmatch(r'/dev/ttyACM[0-9]+', str(target)) and target.is_char_device(),
+         'Unexpected USB device at '+path)
+    usb = (Path('/sys/class/tty')/target.name/'device').resolve(strict=True)
+    for parent in usb.parents:
+        if (parent/'idVendor').exists():
+            need((parent/'idVendor').read_text().strip().lower()=='1d50' and
+                 (parent/'idProduct').read_text().strip().lower()=='614e','Unexpected USB interface')
+            return (parent/'serial').read_text().strip() if (parent/'serial').exists() else ''
+    raise ValueError('No USB parent for '+path)
+
+
+def inventory(sw):
+    from dock2_swap import OFFSET_AUX_MAP
+    live = query('u1dd_optional&configfile=settings')
+    aux = live['u1dd_optional']
+    need(aux['version']=='optional-v1-u1x12-split-hubs1' and aux['prepared']
+         and sorted(aux['present_tools'])==list(NATIVE) and not aux['missing_tools'],
+         'Need both split hubs and eight online AUX tools.')
+    slots = {int(k):v for k,v in aux['tool_usb_slots'].items()}
+    need(slots==OFFSET_AUX_MAP and sorted(slots.values())==list(NATIVE), 'Restart Klipper and the kiosk to synchronize the USB map.')
+    ports = {}
+    for n in NATIVE:
+        path = aux['serials'][str(n)]
+        need(path==live['configfile']['settings'][f'mcu aux{n-4}']['serial']
+             and path.startswith('/dev/serial/by-path/'), 'USB assignment mismatch')
+        ports[str(slots[n])] = dict(path=path, serial=read_id(path))
+    need(len({v['path'] for v in ports.values()})==8 and
+         len({Path(v['path']).resolve() for v in ports.values()})==8,'Duplicate USB port')
+    geo = sw.dock_settings()
+    return dict(ports=ports, geometry={str(k):v for k,v in geo.items()},
+                slots={str(k):v for k,v in slots.items()})
+
+
+def geometry(sw):
+    for bank, g in sw.dock_settings().items():
+        need(sw.taught(bank) and all(g[k] is not None for k in ('clear_y','seat_y','first_x'))
+             and g['clear_y'] < g['seat_y'], f'Complete Dock {bank} Home/Level and XY setup first.')
+
+
+def cold():
+    heaters = ['extruder'+(str(i) if i else '') for i in range(12)]+['heater_bed']
+    s = query('&'.join(k+'=temperature,target' for k in heaters))
+    for k in heaters:
+        need(s[k]['target']==0 and 0 < s[k]['temperature'] < 50, 'Turn heaters off and cool below 50 C. Check '+k)
+
+
+@contextmanager
+def idle(sw):
+    from can_dock_motion import require_idle
+    need(sw.dock.enabled and sw.dock.motion_lock.acquire(False), 'Printer busy')
+    try:
+        require_idle()
+        need(not (sw.job or {}).get('needs_release'), 'Resolve the stopped dock operation first.')
+        native = sw.native()
+        need(native['armed'] is False and native['manual_state']=='idle','Finish manual recovery first.')
+        cold()
+        yield
+    finally:
+        sw.dock.motion_lock.release()
+
+
+def pulse(n):
+    from dock2_swap import request
+    names = [f'fan_generic u1dd_t{i}_part_fan' for i in NATIVE]
+    fans = query('&'.join(k.replace(' ','%20')+'=speed' for k in names))
+    need(all(fans[k]['speed']==0 for k in names),'Turn all part fans off first.')
+    def send(speed):
+        script = f'SET_FAN_SPEED FAN=u1dd_t{n}_part_fan SPEED={speed}'
+        need(request('/printer/gcode/script',{'script':script},timeout=3)=='ok','Fan command failed')
+    try:
+        send(1)
+        time.sleep(5.0)
+    finally:
+        send(0)
+    # Confirm the reported PWM has returned to zero before accepting input.
+    name=names[n-4]
+    for _ in range(10):
+        time.sleep(.10)
+        if query(name.replace(' ','%20')+'=speed')[name]['speed']==0:
+            return
+    raise ValueError('Part fan did not report off. Inspect before retrying.')
+
+
+def saved(inv):
+    rec = read('usb.json')
+    return rec if rec.get('inventory')==inv else {}
+
+
+def remap(inv, labels):
+    need(sorted(labels)==list(TOOLS) and all(type(i) is int for i in labels),'Assign all eight positions once.')
+    return dict(inv,slots={str(label-1):inv['slots'][str(n)] for n,label in zip(NATIVE,labels)})
+
+
+def usb(sw, client, data):
+    op = data['action']
+    if op=='read_pads':
+        return pad_snapshot()
+    with idle(sw):
+        inv = inventory(sw)
+        rec = saved(inv)
+        if op=='scan':
+            return dict(inventory=inv, auto=bool(rec.get('method') in ('pogo3','pogo2')), z_guard=bool(sw and sw.native().get('dock_z_guard')=='z7.1'), verified=bool(rec.get('verified')), pending=bool(rec and not rec['verified']),
+                        results=valid_results(inv),layout=rec.get('layout'),pilots=[n for n in (5,9) if n in PILOTS and PILOTS['key'][:2]==(client,inv)],pilot_layout=PILOTS.get('key',[None]*3)[2])
+        if op=='check_map':
+            need(rec.get('method') in ('pogo3','pogo2') and rec.get('verified') is False and
+                 rec.get('boot') and rec['boot']!=boot(),'Reboot and check the saved USB inventory.')
+            ids=rec.get('identities',{})
+            need(len(ids)==8 and all(ids.values()) and len(set(ids.values()))==8,
+                 'Eight distinct saved identities required.')
+            need(all(ids[str(t)]==inv['ports'][str(inv['slots'][str(t-1)])]['serial'] for t in TOOLS),
+                 'Loaded MCU identities disagree with the observed physical tool map.')
+            need(sw.native().get('dock_z_guard')=='z7.1','Z guard missing')
+            expect(None,None,None)
+            need(inventory(sw)==inv and saved(inv)==rec,'Setup changed during verification.')
+            write('previous-usb.json',rec)
+            write('usb.json',dict(rec,verified=True,verification='postboot_usb',boot=boot()))
+            return dict(done=True,verified=True)
+        if op in ('review','commit'):
+            return proposal(sw,client,data,inv)
+        if op=='fan_check':
+            n=data.get('label')
+            need(type(n) is int and n in TOOLS,'Select a controller')
+            pulse(n-1)
+            return dict(ok=True)
+        if op in ('begin','verify'):
+            PROPOSAL.clear()
+            PILOTS.clear()
+            require_current(inv)
+            if op=='verify':
+                need(rec and rec['boot']!=boot(),'Reboot after saving the port map first.')
+            SESSION.clear()
+            SESSION.update(owner=client, inv=inv, labels=[], checking=op=='verify', pulsed=False)
+        else:
+            need(SESSION.get('owner')==client and SESSION['inv']==inv,'Inventory changed. Start again.')
+            labels=SESSION['labels']
+            if op=='pulse':
+                need(len(labels)<8,'All ports identified.')
+                SESSION['pulsed']=False
+                pulse(NATIVE[len(labels)])
+                SESSION['pulsed']=True
+            elif op=='assign':
+                t=data.get('tool')
+                need(SESSION['pulsed'] and type(t) is int and t in TOOLS and t not in labels,
+                     'Pulse first and select an unused position.')
+                if SESSION['checking']:
+                    need(t==TOOLS[len(labels)],'Wrong fan. Repeat identification before calibration.')
+                labels.append(t)
+                SESSION['pulsed']=False
+            elif op=='save':
+                new=remap(inv,labels)
+                check=SESSION['checking']
+                if check:
+                    need(new==inv and rec and rec['boot']!=boot(),'Saved ports changed.')
+                # Keep the old assignments available for troubleshooting.
+                if read('usb.json'):
+                    write('previous-usb.json',read('usb.json'))
+                record=dict(rec,verified=True,boot=boot()) if check else dict(inventory=new,verified=False,boot=boot(),revision=uuid4().hex)
+                write('usb.json',record)
+                SESSION.clear()
+                return {'done':True,'verified':check}
+            else:
+                raise ValueError('Invalid setup operation')
+        return {k:SESSION[k] for k in ('labels','checking','pulsed','inv')}
+
+
+def boot():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def valid_results(inv):
+    rec=saved(inv)
+    if not rec.get('verified'):
+        return {}
+    if 'sensors' in rec: return rec['sensors']
+    result=read('presence.json')
+    if result.get('revision')!=rec['revision']:
+        return {}
+    return result['tools']
+
+
+def decode(status,pins=PINS):
+    values={}
+    errors=[]
+    seen=set()
+    def finite(v):
+        return type(v) in (float,int) and math.isfinite(v)
+    for name in ('u1x8_presence','u1x8_presence Dock3'):
+        if pins!=PINS and name=='u1x8_presence': continue
+        for obs in status[name]['tools'].values():
+            pin=obs.get('pin')
+            need(pin in pins and pin not in seen,'Duplicate or unexpected ADC pin '+str(pin))
+            seen.add(pin)
+            a,age,stamp=(obs.get(k) for k in ('adc','age_seconds','sample_print_time'))
+            if obs.get('sample_fresh') is not True:
+                why=obs.get('reason') or 'not fresh'
+            elif not finite(age) or age<0:
+                why='invalid age'
+            elif age>.25:
+                why='over 250ms'
+            elif not finite(a) or not 0<=a<=1:
+                why='invalid ADC'
+            elif not finite(stamp):
+                why='invalid timestamp'
+            else:
+                values[pin]=(a,stamp)
+                continue
+            ms=f'{age*1000:.1f}ms' if finite(age) else 'age n/a'
+            errors.append(f"{pin} {why} {ms} rej={obs.get('rejected_samples','?')}")
+    errors.extend('Missing '+p for p in sorted(pins-seen))
+    need(not errors,' | '.join(errors))
+    return values
+
+
+def raw_window(sw, hold=None,pins=PINS):
+    # Discard the initial snapshot, then collect independent post-motion reports.
+    samples={p:[] for p in pins}
+    deadline=time.monotonic()+2.8
+    last=None
+    while min(map(len,samples.values()))<6:
+        sw.dock.check()
+        if hold: hold.verify()
+        need(time.monotonic()<deadline,'ADC samples did not advance')
+        data=decode(query('u1x8_presence&u1x8_presence%20Dock3'),pins)
+        if last is None:
+            last={k:v[1] for k,v in data.items()}
+        else:
+            for k,(a,stamp) in data.items():
+                need(stamp>=last[k],'ADC clock reset')
+                if stamp>last[k]:
+                    last[k]=stamp
+                    samples[k].append(a)
+        time.sleep(.05)
+    if hold: hold.verify()
+    sw.dock.check()
+    for p,v in samples.items():
+        need(max(v)-min(v)<=.025, 'Unstable input '+p)
+    return samples
+
+
+def window(sw, hold=None, pins=PINS):
+    # Only one marginal low in an otherwise steady six-sample seated-like
+    # channel can request a completely new window. Never sanitize a sample.
+    samples=raw_window(sw,hold,pins)
+    near=[(pin,a) for pin,vs in samples.items() for a in vs if a*3300<=25]
+    if len(near)==1 and near[0][1]*3300>=24 and max(samples[near[0][0]])*3300<=120:
+        retry=raw_window(sw,hold,pins)
+        need(all(abs(mean(retry[p])-mean(samples[p]))<=.025 for p in pins),
+             'Sensor state changed during recheck')
+        return retry
+    return samples
+
+
+def pad_snapshot():
+    """Diagnostics only. Never substitute a missing channel or infer a tool ID."""
+    status=query('u1x8_presence&u1x8_presence%20Dock3')
+    result={}
+    def valid(v):
+        return type(v) in (float,int) and math.isfinite(v)
+    for bank,key in ((2,'u1x8_presence Dock3'),(3,'u1x8_presence')):
+        tools=(status.get(key) or {}).get('tools',{})
+        for i in range(4):
+            pin=f'{BANK[bank]}:gpio{26+i}'
+            matches=[v for v in tools.values() if isinstance(v,dict) and v.get('pin')==pin]
+            if len(matches)!=1:
+                result[pin]={'error':'Missing' if not matches else 'Duplicate'}
+                continue
+            v=matches[0]
+            age,a,stamp=(v.get(k) for k in ('age_seconds','adc','sample_print_time'))
+            row=result[pin]={'age':round(age*1000) if valid(age) else None}
+            if v.get('sample_fresh') is not True or not valid(age) or not 0<=age<=.25:
+                row['error']='Stale'
+            elif not valid(stamp) or not valid(a) or not 0<=a<=1:
+                row['error']='Invalid'
+            else:
+                row.update(mv=round(a*3300,2),stamp=stamp)
+    return result
+
+
+def band(v):
+    return dict(mean=mean(v),low=max(0,min(v)-.01),high=min(1,max(v)+.01),samples=v)
+
+
+class Learn:
+    def __init__(self,baseline):
+        self.base=baseline
+        self.tools={}
+        self.pending=None
+
+    def compare(self,w,expected=None):
+        shifts={p:abs(mean(w[p])-mean(self.base[p])) for p in self.base}
+        changed=[p for p,d in shifts.items() if d>=.06]
+        need(all(d<=.025 or d>=.06 for d in shifts.values()),'Ambiguous sensor change')
+        if expected=='pick':
+            need(len(changed)==1,'Expected exactly one changed sensor')
+            return changed[0]
+        need(not changed,'A tool did not return to baseline')
+
+    def pick(self,t,w):
+        p=self.compare(w,'pick')
+        need(self.pending is None and all(k==t or row['pin']!=p for k,row in self.tools.items()),
+             'Sensor already assigned')
+        need(.008<mean(self.base[p])<.99 and .008<mean(w[p])<.99,'Signal at supply or ground on '+p)
+        row=self.tools.setdefault(t,dict(pin=p,seated=list(self.base[p]),empty=[],cycles=0))
+        need(row['pin']==p,'Different sensor changed on repeat')
+        row['empty'].extend(w[p])
+        need(max(row['empty'])-min(row['empty'])<=.04,'Inconsistent empty readings')
+        self.pending=t
+
+    def place(self,t,w):
+        need(self.pending==t,'Unexpected return')
+        self.compare(w)
+        row=self.tools[t]
+        row['seated'].extend(w[row['pin']])
+        a,b=band(row['seated']),band(row['empty'])
+        need(max(a['low'],b['low'])-min(a['high'],b['high'])>=.01,'Sensor bands overlap or too close')
+        row['cycles']+=1
+        self.pending=None
+
+    def finish(self,tools):
+        need(self.pending is None and set(self.tools)==set(tools) and all(r['cycles']==2 for r in self.tools.values()),
+             'Incomplete presence calibration')
+        return {str(t):dict(pin=r['pin'],cycles=2,seated=band(r['seated']),empty=band(r['empty']))
+                for t,r in self.tools.items()}
+
+
+# The raw section name is historical. The 107 ADC bank is on PHYSICAL Dock 2.
+BANK = {2:'AHub2', 3:'ahub'}
+BANK_SERIAL = {'AHub2':'@@ahub2@@','ahub':'@@ahub@@'}
+PILOTS = {}
+PROPOSAL = {}
+def pins_for(layout):
+    need(layout in ('2','both'), 'Select Dock 2 only or both wired.')
+    return {f'{BANK[b]}:gpio{i}' for b in ((2,) if layout=='2' else (2,3)) for i in range(26,30)}
+
+
+def read_latches():
+    from dock2_swap import request
+    r = request('/printer/objects/query?u1x12_aux_latch',timeout=.45)
+    return r['eventtime'], r['status']['u1x12_aux_latch']
+
+
+def classify(data, elapsed):
+    need(data['version']=='0.1.1', 'Review AUX latch firmware version')
+    heads=data['tools']
+    need(set(heads)=={'T%d'%t for t in TOOLS}, 'Expected eight AUX latch pairs')
+    mounted=[]
+    for t in TOOLS:
+        signals=heads[f'T{t}']
+        flags=[]
+        for name,pin,limit in [('active','PB1',47000/51700),('grab_valid','PA3',390/5090)]:
+            v=signals[name]
+            a,age=v['adc'],v['age_s']
+            need(v['pin']==f'aux{t-5}:{pin}' and type(a) in (int,float) and 0<=a<=1
+                 and type(age) in (int,float) and 0<=age<=.22 and age+.005<elapsed,
+                 f'Invalid or stale AUX{t-5} {name}')
+            if v['within_stock_band'] is True and a<limit:
+                flags.append(True)
+            elif v['within_stock_band'] is False and a>=.95:
+                flags.append(False)
+            else:
+                raise ValueError(f'Ambiguous AUX{t-5} {name}')
+        need(flags[0]==flags[1],f'Conflicting pogo inputs on AUX{t-5}')
+        if flags[0]:
+            mounted.append(t)
+    need(len(mounted)<=1, 'Multiple mounted AUX tools')
+    return mounted[0] if mounted else None
+
+
+def latch(sw, hold=None):
+    # Require two complete, independent sets acquired after the previous query.
+    # Use Klipper eventtime deltas, with margin for rounded age_s and zero clipping.
+    def check():
+        # A read-only review has no active motion lease. All live transfers do.
+        if sw is not None: sw.dock.check()
+        if hold is not None: hold.verify()
+    check()
+    last,_=read_latches()
+    for i in range(2):
+        for _ in range(3):
+            time.sleep(.09)
+            check()
+        stamp,data=read_latches()
+        check()
+        need(.24<stamp-last<1.25,'Latch clock or polling delay')
+        curr=classify(data,stamp-last)
+        if i: need(curr==previous,'Pogo identity changed')
+        previous=curr
+        last=stamp
+    return previous
+
+
+def expect(sw, hold, expected):
+    need(latch(sw,hold)==expected,'Unexpected carriage identity. Stop and inspect.')
+
+
+def field_check(inv):
+    need(len({p['serial'] for p in inv['ports'].values() if p['serial']})==8,
+         'Require eight distinct MCU serials.')
+    s=query('configfile=settings&toolhead=homed_axes')
+    need(set(s['toolhead']['homed_axes'])==set('xyz'),'Home XYZ through the verified procedure first.')
+    cfg=s['configfile']['settings']
+    for hub,serial in BANK_SERIAL.items():
+        path=cfg['mcu '+hub.lower()]['serial']
+        need(path.endswith('_'+serial+'-if00') and read_id(path)==serial, 'Check '+hub+' identity')
+
+
+def seated(w):
+    for p,v in w.items():
+        need(len(v)>=6 and min(v)*3.3>.025 and max(v)*3.3<=.120,
+             p+' outside provisional seated range. Check tool and harness.')
+
+
+class Discovery:
+    def __init__(self, layout, baseline):
+        self.pins=pins_for(layout)
+        need(set(baseline)==self.pins,'Wrong ADC bank')
+        seated(baseline)
+        self.learn=Learn(baseline)
+        self.ids={}
+        self.count={}
+        self.held=None
+
+    def wired(self,t):
+        return t<=8 or len(self.pins)==8
+
+    def held_window(self,t,w):
+        if self.wired(t):
+            p=self.learn.compare(w,'pick')
+            need(p.startswith(BANK[2 if t<=8 else 3]+':') and
+                 self.learn.tools[t]['pin']==p,'Wrong presence bank or channel')
+            need(min(w[p])*3.3>=1.20 and max(w[p])*3.3<=2.05, 'Unexpected empty sensor level')
+            seated({k:v for k,v in w.items() if k!=p})
+        else:
+            self.rest(w)
+
+    def rest(self,w):
+        seated(w)
+        self.learn.compare(w)
+
+    def pick(self,t,observed,w):
+        need(self.held is None and observed in TOOLS and self.ids.get(t,observed)==observed
+             and all(k==t or v!=observed for k,v in self.ids.items()),'Missing, duplicate or inconsistent MCU')
+        if self.wired(t): self.learn.pick(t,w)
+        self.held_window(t,w)
+        self.ids[t]=observed
+        self.held=t
+
+    def placed(self,t,w):
+        need(self.held==t,'Wrong return position')
+        self.rest(w)
+        if self.wired(t): self.learn.place(t,w)
+        self.count[t]=self.count.get(t,0)+1
+        self.held=None
+
+    def finish(self,inv):
+        need(self.held is None and self.count=={t:2 for t in TOOLS} and
+             sorted(self.ids.values())==list(TOOLS),'Incomplete discovery')
+        by_label={v:k for k,v in self.ids.items()}
+        labels=[by_label[t] for t in TOOLS]
+        sensors=self.learn.finish([t for t in TOOLS if self.wired(t)])
+        need({r['pin'] for r in sensors.values()}==self.pins,'Incomplete sensor map')
+        return dict(labels=labels,inventory=remap(inv,labels),sensors=sensors)
+
+
+def check_idle_snapshot(snapshot):
+    # Read-only UI hint. The action itself must independently check two new samples.
+    if snapshot.get('state')!='idle' or snapshot.get('busy'):return
+    try:
+        seen=classify(read_latches()[1],.27)
+        if seen is not None:
+            raise ValueError(f'AUX{seen-5} on carriage outside a held session. Inspect before moving.')
+    except Exception as exc:
+        snapshot.update(ready=False,available=False,error=str(exc))
+
+
+def rejection_counts(pins):
+    raw=query('u1x8_presence&u1x8_presence%20Dock3')
+    decode(raw,pins)
+    counts={}
+    for key in (('u1x8_presence Dock3',) if pins!=PINS else ('u1x8_presence Dock3','u1x8_presence')):
+        for v in raw[key]['tools'].values():
+            n=v.get('rejected_samples')
+            need(type(n) is int and n>=0,'Missing ADC diagnostics for '+v['pin'])
+            counts[v['pin']]=n
+    return counts
+
+
+def empty_aux_guard():
+    # Identity may still be permuted. Any mounted or uncertain AUX blocks clearance.
+    try:
+        seen=latch(None)
+    except Exception as err:
+        raise ValueError('Cannot verify AUX release. Inspect carriage. '+str(err)) from err
+    need(seen is None, f'AUX{seen-5 if seen else "?"} on carriage. Attach and recovery blocked. Inspect physically.')
+
+def finish_pair(sw,client,job_id):
+    with sw.dock.lock:
+        p=sw.dock.pending or {}
+        j=sw.job or {}
+        need(p.get('client')==client and p.get('id')==job_id and j.get('id')==job_id
+             and j.get('presence_setup') and j.get('phase')=='running' and j.get('batch_active')
+             and not sw.dock.abort.is_set(), 'No active discovery batch on this screen')
+        j['finish_pair']=True
+    return dict(finishing=True)
+
+
+def discovery(sw,data,client):
+    from can_dock_motion import valid_id
+    from dock2_swap import request, GCODE, save_json
+    scope,layout=data['scope'],data['layout']
+    need(scope in ('T5','T9','all') and valid_id(data['id']) and data.get('checked') is True,
+         'Confirm dock travel, wiring and geometry')
+    if scope=='all':
+        need(layout=='both' and data.get('sequence')=='verify2','Map all requires both wired banks and Setup 0.2.6.')
+    pins=pins_for(layout)
+    tools={'T5':(5,), 'T9':(9,), 'all':TOOLS}[scope]
+    speed=100 if scope=='all' else 50
+    opts=dict(id=data['id'],client=client,tools=tools,percent=speed,lift_speed=200,lift_accel=1000,
+              scope=scope,layout=layout)
+    def preflight():
+        status,source=sw.manual_source(tools[0],'attach')
+        need(source is None and status['manual_state']=='idle' and status['ready']
+             and status['bed_reference'] and not status['home_xy_needed'],'Check homing and empty carriage')
+        cold()
+        inv=inventory(sw)
+        field_check(inv)
+        require_current(inv)
+        expect(sw,None,None)
+        return inv
+
+    def run(settings,calibrated,geo):
+        token=uuid4().hex
+        armed=False
+        try:
+            PROPOSAL.clear()
+            SESSION.clear()
+            need(sw.native().get('dock_z_guard')=='z7.1','Install and verify the Z7 guard before automatic mapping.')
+            sw.verify_calibration_docks(settings)
+            inv=preflight()
+            key=(client,inv,layout,boot())
+            if scope=='T5':
+                PILOTS.clear()
+                PILOTS['key']=key
+            else:
+                need(PILOTS.get('key')==key and 5 in PILOTS,'Pass T5 first on this screen and wiring.')
+                if scope=='T9': PILOTS.pop(9,None)
+                else: need(9 in PILOTS,'Pass T9 first.')
+            need(inv['geometry']=={str(k):v for k,v in geo.items()},'Geometry changed')
+            if scope!='all':
+                sw.calibration_confirm('presence_ready',
+                    scope+' pilot at 50%. Confirm both UP, seats full, carriage empty and paths clear.')
+            else:
+                need(len(pins)==8 and not sw.job.get('manual_exchange'),'Check all eight sensors and discovery mode.')
+                sw.progress('Map all · checking both docks')
+            sw.verify_calibration_docks(settings)
+            need(preflight()==inv,'Setup changed')
+            m=Discovery(layout,window(sw,pins=pins))
+            points={f'D{b}_{k}':geo[b][f] for b in (2,3) for k,f in (('CLEAR','clear_y'),('SEAT','seat_y'))}
+            sw.dock.check()
+            armed=True
+            sw.command('ARM',moving=True,TOKEN=token,CLEAR=1,DOCKS=3,MANUAL=1,**points)
+            need(sw.native()['stock'] is None,'Stock head on carriage')
+            counts=rejection_counts(pins)
+            def observe(phase,path,t,hold):
+                with sw.dock.lock:
+                    sw.job['transfer']=f'T{t} {path} {phase}'
+
+                def sample(): return window(sw,hold,pins)
+                picking=path=='PICK'
+                if phase=='before':
+                    if picking:
+                        hold.verify()
+                        need(inventory(sw)==inv,'Hardware changed during discovery')
+                    cold()
+                    if picking: m.rest(sample())
+                    else: m.held_window(t,sample())
+                    expect(sw,hold,None if picking else m.ids[t])
+                    return
+                faults=rejection_counts(pins)
+                hold.verify()
+                for k in counts:
+                    need(counts[k]==faults[k],f'T{t} {path} {k} rejected ADC count {counts[k]} to {faults[k]}')
+                current=latch(sw,hold)
+                readings=sample()
+                if picking:
+                    m.pick(t,current,readings)
+                    pin=m.learn.tools[t]['pin'] if m.wired(t) else 'no sensor'
+                    pair=(current,pin)
+                    if scope=='all' and t in (5,9): need(PILOTS[t]==pair,'Pilot identity changed')
+                    if scope=='T9': need(current!=PILOTS[5][0],'Duplicate pilot identity')
+                    msg=f'AUX{current-5} · {pin}. Confirm ONLY T{t} latched, seat empty and clear to return.'
+                else:
+                    need(current is None,'Latch did not release')
+                    m.placed(t,readings)
+                    msg=('NO seat sensor. ' if not m.wired(t) else '')+'Confirm fully seated, square, carriage empty. Next motion may raise dock.'
+                cycle=m.count.get(t,0)+int(picking)
+                evidence=dict(tool=t,cycle=cycle,path=path,observed_aux=current-5 if current else None,
+                              pad=m.learn.tools[t]['pin'] if m.wired(t) else None)
+                if evidence['pad']:
+                    volts=readings[evidence['pad']]
+                    evidence['post_move_mv']=[round(v*3300,2) for v in (min(volts),mean(volts),max(volts))]
+                with sw.dock.lock:
+                    sw.job.setdefault('observations',[]).append(evidence)
+                if scope!='all':
+                    sw.calibration_confirm('picked' if picking else 'presence_seat',
+                        f'T{t} · cycle {cycle}. '+msg,down_hold=hold)
+                    if picking: m.held_window(t,sample())
+                    else: m.rest(sample())
+                    expect(sw,hold,current)
+                need(rejection_counts(pins)==counts,'ADC rejection during transfer')
+                sw.dock.check()
+                sw.command('MANUAL_CONFIRM',TOKEN=token,PATH=path,TOOL=t)
+                hold.verify()
+            def finishing():
+                with sw.dock.lock:
+                    return bool(sw.job.get('finish_pair'))
+            def before_raise(hold):
+                with sw.dock.lock: sw.job['transfer']=f'Dock {hold.bank} lift'
+                need(m.held is None and m.learn.pending is None,'Transfer incomplete')
+                cold()
+                need(rejection_counts(pins)==counts,'ADC rejection before lift')
+                m.rest(window(sw,hold,pins))
+                expect(sw,hold,None)
+                hold.verify()
+                sw.dock.check()
+            with sw.dock.lock: sw.job['batch_active']=scope=='all'
+            visits=(2,3,2,3) if scope=='all' else (2,3)
+            for index,bank in enumerate(visits):
+                group=[t for t in tools if (2 if t<=8 else 3)==bank]
+                if not group or finishing(): continue
+                sw.dock.check()
+                cold()
+                need(rejection_counts(pins)==counts,'ADC rejection before staging')
+                need(inventory(sw)==inv,'Hardware changed')
+                if scope=='all':
+                    sw.progress(('Mapping' if index<2 else 'Verifying')+f' Dock {bank}')
+                expect(sw,None,None)
+                m.rest(window(sw,pins=pins))
+                actions=tuple((path,t) for t in group for path in ('PICK','PLACE'))
+                with sw.dock.lock: sw.job['transfer']=f'Dock {bank} staging'
+                sw.visit(bank,actions,token,dict(settings,observe=observe,
+                         finish_pair=finishing,before_raise=before_raise),calibrated)
+                sw.verify_calibration_docks(settings)
+                need(rejection_counts(pins)==counts,'ADC rejection during lift')
+                m.rest(window(sw,pins=pins))
+            with sw.dock.lock: sw.job.update(batch_active=False,transfer='Final verification')
+            expect(sw,None,None)
+            sw.command('END',TOKEN=token)
+            need(sw.native()['armed'] is False,'Exchange did not disarm')
+            armed=False
+            sw.dock.check()
+            need(preflight()==inv,'Setup changed during discovery')
+            if finishing():
+                PILOTS.clear()
+                sw.progress('Stopped between pairs. Both UP verified. No map saved. Repeat pilots.')
+                with sw.dock.lock: sw.job['phase']='cancelled'
+                return
+            if scope=='all':
+                need(rejection_counts(pins)==counts,'ADC rejection during discovery')
+                result=m.finish(inv)
+                PROPOSAL.update(result,owner=client,inv=inv,id=settings['id'],layout=layout,boot=boot())
+                sw.progress('Eight positions identified. Review before saving.')
+            else:
+                t=tools[0]
+                need(m.count=={t:1} and m.held is None,'Incomplete pilot')
+                pin=m.learn.tools[t]['pin'] if m.wired(t) else 'no sensor'
+                PILOTS[t]=(m.ids[t],pin)
+                sw.progress(f'T{t} passed · AUX{m.ids[t]-5} · {pin}. No map saved.')
+            with sw.dock.lock: sw.job['phase']='complete'
+        except Exception as exc:
+            PROPOSAL.clear()
+            PILOTS.clear()
+            if armed:
+                try: request('/printer/gcode/script',{'script':f'{GCODE} ACTION=MANUAL_ABORT TOKEN={token}'},timeout=2)
+                except Exception: pass
+            with sw.dock.lock:
+                step=sw.job.get('transfer','Setup')
+                sw.job.update(phase='failed',stage=f'{step} · {exc}',needs_release=armed)
+        finally:
+            try:
+                with sw.dock.lock:
+                    sw.confirmation=None
+                    sw.job.update(confirmation=None,confirmation_kind=None)
+                    snap=dict(sw.job)
+                save_json(sw.report.with_name('x12-discovery-last.json'),snap)
+            finally:
+                with sw.dock.lock:
+                    sw.dock.pending=None
+                    sw.dock.motion_lock.release()
+    sw.start_attended(opts,run,{'presence_setup':True,'percent':speed},'Checking docks and carriage')
+
+
+def require_current(inv):
+    rec=read('usb.json')
+    if rec:
+        need(rec['inventory']['slots']==inv['slots'] and (rec.get('verified') or rec.get('boot')!=boot()),
+             'Reboot after saving before using setup again.')
+
+
+def proposal(sw,client,data,inv):
+    p=PROPOSAL
+    need(p and p['owner']==client and p['inv']==inv and p['id']==data['id'] and p['boot']==boot(),
+         'Review expired. Recheck inventory and run discovery again.')
+    need(remap(inv,p['labels'])==p['inventory'],'USB proposal changed')
+    field_check(inv)
+    need(sw.native()['stock'] is None, 'Remove any stock tool before review.')
+    expect(None,None,None)
+    if data['action']=='review':
+        return {k:p[k] for k in ('labels','inventory','layout','sensors','id')}
+    require_current(inv)
+    if read('usb.json'): write('previous-usb.json',read('usb.json'))
+    write('usb.json',dict(inventory=p['inventory'],verified=False,boot=boot(),revision=uuid4().hex,
+          diagnostic_only=True,layout=p['layout'],sensors=p['sensors'],method='pogo2',
+          identities={str(t):inv['ports'][str(inv['slots'][str(i)])]['serial']
+                      for i,t in zip(NATIVE,p['labels'])}))
+    PROPOSAL.clear()
+    PILOTS.clear()
+    SESSION.clear()
+    return dict(done=True,verified=False)
+
+
+class SetupAPI:
+    def do_GET(self):
+        if self.path==API:
+            client=self.swap_client()
+            if not client:
+                return self.json_reply(403,{'error':'Managed screen only'})
+            sw=self.can_dock.swap_test
+            from dock2_swap import PHONE_HOME_S
+            job_id=self.headers.get('X-X12-Job')
+            with sw.dock.lock:
+                job=sw.job or {}
+                pending=sw.dock.pending
+                if (not job.get('presence_setup') or not job_id or job.get('id')!=job_id
+                        or (pending and (pending['client']!=client or pending.get('id')!=job_id))):
+                    return self.json_reply(409,{'error':'Setup session unavailable'})
+                if pending and pending['id']==job['id'] and self.headers.get('X-X12-Watch')=='active' and not sw.dock.abort.is_set():
+                    sw.dock.lease=time.monotonic()+PHONE_HOME_S
+                display={k:job[k] for k in ('id','phase','stage','confirmation','confirmation_kind','needs_release')}
+                display.update(batch_active=job.get('batch_active',False),finish_pair=job.get('finish_pair',False))
+            return self.json_reply(200,display)
+        if self.path!='/x12-setup.js':
+            return super().do_GET()
+        if (not self.control or not self.control.managed or
+                self.headers.get_all('Host')!=[f'127.0.0.1:{self.server.server_port}']):
+            return self.send_error(403)
+        b=Path(__file__).with_name('x12-setup.js').read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type','text/javascript; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length',str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_POST(self):
+        if self.path!=API:
+            return super().do_POST()
+        client=self.swap_client()
+        if not client or self.headers.get_all('Origin')!=[f'http://127.0.0.1:{self.server.server_port}']:
+            return self.json_reply(403,{'error':'Use the managed touchscreen'})
+        try:
+            length=int(self.headers['Content-Length'])
+            need(self.headers.get_all('Content-Length')==[str(length)] and 0<length<=512
+                 and not self.headers.get('Transfer-Encoding') and self.headers.get_content_type()=='application/json',
+                 'Invalid setup request')
+            self.connection.settimeout(2)
+            d=json.loads(self.rfile.read(length))
+            need(type(d) is dict and type(d.get('action')) is str,'Invalid request')
+            sw=self.can_dock.swap_test
+            need(LOCK.acquire(False),'Another setup request is active.')
+            try:
+                if d['action']=='finish_pair':
+                    result=finish_pair(sw,client,d.get('id'))
+                elif d['action']=='discover':
+                    discovery(sw,d,client)
+                    result={'id':d['id']}
+                else:
+                    result=usb(sw,client,d)
+            finally:
+                LOCK.release()
+        except Exception as exc:
+            return self.json_reply(409,{'error':str(exc)})
+        return self.json_reply(200,result)

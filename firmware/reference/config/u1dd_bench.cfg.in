@@ -1,0 +1,365 @@
+# Dock 2 uses firmware T4–T7 (touchscreen T5–T8).
+# T4 temperature control enabled at startup; 300 C target limit and full heater PWM.
+# Heatbreak fan follows the stock temperature/target-dependent profile.
+
+[u1dd_bench]
+heat_limit: 300
+require_arm: False
+
+[output_pin u1dd_t4_heat_sw]
+pin: !aux0:PB7
+value: 1
+shutdown_value: 0
+
+[fan_generic u1dd_t4_part_fan]
+pin: aux0:PB3
+cycle_time: 0.005
+shutdown_speed: 0
+tachometer_pin: aux0:PB4
+tachometer_poll_interval: 0.001
+
+[heater_fan u1dd_t4_nozzle_fan]
+external_temp_guard_fan_speed: 1.0
+external_temp_guard_range: -15.0, 45.0
+external_temp_sensor: cavity
+fan_speed: 1
+heater: extruder4
+heater_temp: 45
+max_power: 1
+pin: !aux0:PB0
+probe_speed: 0.5
+shutdown_speed: 0
+stepped_temp_table:
+    45, 0.3
+    60, 0.35
+    70, 0.4
+    100, 0.45
+    140, 0.5
+    160, 0.6
+    180, 0.65
+    200, 0.7
+    220, 0.75
+    230, 0.8
+    240, 0.85
+    260, 0.9
+tachometer_pin: aux0:PA10
+tachometer_poll_interval: 0.0005
+
+[extruder4]
+u1dd_bench: True
+step_pin: aux0:PA8
+dir_pin: aux0:PA9
+enable_pin: !aux0:PB2
+microsteps: 16
+rotation_distance: 4.95
+nozzle_diameter: 0.400
+filament_diameter: 1.750
+max_extrude_only_distance: 50
+max_extrude_only_velocity: 10
+max_extrude_only_accel: 500
+heater_pin: aux0:PB5
+sensor_type: NTC_100K_3950_PRECISE
+sensor_pin: aux0:PA2
+control: pid
+pid_kp: 33.540
+pid_ki: 9.317
+pid_kd: 30.186
+pwm_cycle_time: 0.05
+max_power: 1.0
+smooth_time: 2
+min_temp: 0
+max_temp: 300
+max_temp_overshoot: 10
+min_temp_overshoot: 10
+min_extrude_temp: 170
+allow_pid_calibrate: False
+park_check_enable: False
+fan_speed_check_enable: False
+fan: fan_generic u1dd_t4_part_fan
+switch_extruder_ctr_fan_pwm: False
+
+[tmc2209 extruder4]
+uart_pin: aux0:PA15
+uart_address: 3
+run_current: 0.8
+hold_current: 0.2
+sense_resistor: 0.150
+driver_iholddelay: 15
+driver_tpowerdown: 137
+
+[gcode_macro T4]
+gcode:
+    DD_BENCH_SELECT TOOL=4
+
+[gcode_macro T5]
+gcode:
+    DD_BENCH_SELECT TOOL=5
+
+[gcode_macro T6]
+gcode:
+    DD_BENCH_SELECT TOOL=6
+
+[gcode_macro T7]
+gcode:
+    DD_BENCH_SELECT TOOL=7
+
+# U1DD optional auxiliary tools; physical AHUB ports define tool numbers.
+
+[u1dd_optional]
+tools: 4, 5, 6, 7
+startup_scan_seconds: 1.0
+
+[mcu aux1]
+serial: <LOCAL_DEVICE_REQUIRED>
+restart_method: command
+
+[output_pin u1dd_t5_heat_sw]
+pin: !aux1:PB7
+value: 1
+shutdown_value: 0
+
+[fan_generic u1dd_t5_part_fan]
+pin: aux1:PB3
+cycle_time: 0.005
+shutdown_speed: 0
+tachometer_pin: aux1:PB4
+tachometer_poll_interval: 0.001
+
+[heater_fan u1dd_t5_nozzle_fan]
+external_temp_guard_fan_speed: 1.0
+external_temp_guard_range: -15.0, 45.0
+external_temp_sensor: cavity
+fan_speed: 1
+heater: extruder5
+heater_temp: 45
+max_power: 1
+pin: !aux1:PB0
+probe_speed: 0.5
+shutdown_speed: 0
+stepped_temp_table:
+    45, 0.3
+    60, 0.35
+    70, 0.4
+    100, 0.45
+    140, 0.5
+    160, 0.6
+    180, 0.65
+    200, 0.7
+    220, 0.75
+    230, 0.8
+    240, 0.85
+    260, 0.9
+tachometer_pin: aux1:PA10
+tachometer_poll_interval: 0.0005
+
+[extruder5]
+u1dd_bench: True
+step_pin: aux1:PA8
+dir_pin: aux1:PA9
+enable_pin: !aux1:PB2
+microsteps: 16
+rotation_distance: 4.95
+nozzle_diameter: 0.400
+filament_diameter: 1.750
+max_extrude_only_distance: 50
+max_extrude_only_velocity: 10
+max_extrude_only_accel: 500
+heater_pin: aux1:PB5
+sensor_type: NTC_100K_3950_PRECISE
+sensor_pin: aux1:PA2
+control: pid
+pid_kp: 33.540
+pid_ki: 9.317
+pid_kd: 30.186
+pwm_cycle_time: 0.05
+max_power: 1.0
+smooth_time: 2
+min_temp: 0
+max_temp: 300
+max_temp_overshoot: 10
+min_temp_overshoot: 10
+min_extrude_temp: 170
+allow_pid_calibrate: False
+park_check_enable: False
+fan_speed_check_enable: False
+fan: fan_generic u1dd_t5_part_fan
+switch_extruder_ctr_fan_pwm: False
+
+[tmc2209 extruder5]
+uart_pin: aux1:PA15
+uart_address: 3
+run_current: 0.8
+hold_current: 0.2
+sense_resistor: 0.150
+driver_iholddelay: 15
+driver_tpowerdown: 137
+
+[mcu aux2]
+serial: <LOCAL_DEVICE_REQUIRED>
+restart_method: command
+
+[output_pin u1dd_t6_heat_sw]
+pin: !aux2:PB7
+value: 1
+shutdown_value: 0
+
+[fan_generic u1dd_t6_part_fan]
+pin: aux2:PB3
+cycle_time: 0.005
+shutdown_speed: 0
+tachometer_pin: aux2:PB4
+tachometer_poll_interval: 0.001
+
+[heater_fan u1dd_t6_nozzle_fan]
+external_temp_guard_fan_speed: 1.0
+external_temp_guard_range: -15.0, 45.0
+external_temp_sensor: cavity
+fan_speed: 1
+heater: extruder6
+heater_temp: 45
+max_power: 1
+pin: !aux2:PB0
+probe_speed: 0.5
+shutdown_speed: 0
+stepped_temp_table:
+    45, 0.3
+    60, 0.35
+    70, 0.4
+    100, 0.45
+    140, 0.5
+    160, 0.6
+    180, 0.65
+    200, 0.7
+    220, 0.75
+    230, 0.8
+    240, 0.85
+    260, 0.9
+tachometer_pin: aux2:PA10
+tachometer_poll_interval: 0.0005
+
+[extruder6]
+u1dd_bench: True
+step_pin: aux2:PA8
+dir_pin: aux2:PA9
+enable_pin: !aux2:PB2
+microsteps: 16
+rotation_distance: 4.95
+nozzle_diameter: 0.400
+filament_diameter: 1.750
+max_extrude_only_distance: 50
+max_extrude_only_velocity: 10
+max_extrude_only_accel: 500
+heater_pin: aux2:PB5
+sensor_type: NTC_100K_3950_PRECISE
+sensor_pin: aux2:PA2
+control: pid
+pid_kp: 33.540
+pid_ki: 9.317
+pid_kd: 30.186
+pwm_cycle_time: 0.05
+max_power: 1.0
+smooth_time: 2
+min_temp: 0
+max_temp: 300
+max_temp_overshoot: 10
+min_temp_overshoot: 10
+min_extrude_temp: 170
+allow_pid_calibrate: False
+park_check_enable: False
+fan_speed_check_enable: False
+fan: fan_generic u1dd_t6_part_fan
+switch_extruder_ctr_fan_pwm: False
+
+[tmc2209 extruder6]
+uart_pin: aux2:PA15
+uart_address: 3
+run_current: 0.8
+hold_current: 0.2
+sense_resistor: 0.150
+driver_iholddelay: 15
+driver_tpowerdown: 137
+
+[mcu aux3]
+serial: <LOCAL_DEVICE_REQUIRED>
+restart_method: command
+
+[output_pin u1dd_t7_heat_sw]
+pin: !aux3:PB7
+value: 1
+shutdown_value: 0
+
+[fan_generic u1dd_t7_part_fan]
+pin: aux3:PB3
+cycle_time: 0.005
+shutdown_speed: 0
+tachometer_pin: aux3:PB4
+tachometer_poll_interval: 0.001
+
+[heater_fan u1dd_t7_nozzle_fan]
+external_temp_guard_fan_speed: 1.0
+external_temp_guard_range: -15.0, 45.0
+external_temp_sensor: cavity
+fan_speed: 1
+heater: extruder7
+heater_temp: 45
+max_power: 1
+pin: !aux3:PB0
+probe_speed: 0.5
+shutdown_speed: 0
+stepped_temp_table:
+    45, 0.3
+    60, 0.35
+    70, 0.4
+    100, 0.45
+    140, 0.5
+    160, 0.6
+    180, 0.65
+    200, 0.7
+    220, 0.75
+    230, 0.8
+    240, 0.85
+    260, 0.9
+tachometer_pin: aux3:PA10
+tachometer_poll_interval: 0.0005
+
+[extruder7]
+u1dd_bench: True
+step_pin: aux3:PA8
+dir_pin: aux3:PA9
+enable_pin: !aux3:PB2
+microsteps: 16
+rotation_distance: 4.95
+nozzle_diameter: 0.400
+filament_diameter: 1.750
+max_extrude_only_distance: 50
+max_extrude_only_velocity: 10
+max_extrude_only_accel: 500
+heater_pin: aux3:PB5
+sensor_type: NTC_100K_3950_PRECISE
+sensor_pin: aux3:PA2
+control: pid
+pid_kp: 33.540
+pid_ki: 9.317
+pid_kd: 30.186
+pwm_cycle_time: 0.05
+max_power: 1.0
+smooth_time: 2
+min_temp: 0
+max_temp: 300
+max_temp_overshoot: 10
+min_temp_overshoot: 10
+min_extrude_temp: 170
+allow_pid_calibrate: False
+park_check_enable: False
+fan_speed_check_enable: False
+fan: fan_generic u1dd_t7_part_fan
+switch_extruder_ctr_fan_pwm: False
+
+[tmc2209 extruder7]
+uart_pin: aux3:PA15
+uart_address: 3
+run_current: 0.8
+hold_current: 0.2
+sense_resistor: 0.150
+driver_iholddelay: 15
+driver_tpowerdown: 137

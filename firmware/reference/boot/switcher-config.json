@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "input": "/dev/input/event0",
+  "corner": "bottom-center",
+  "corner_size": 130,
+  "hold_seconds": 3,
+  "motion_tolerance": 32,
+  "swap_xy": false,
+  "invert_x": false,
+  "invert_y": false
+}

@@ -1,0 +1,7 @@
+[u1x8_pc02_test]
+enabled: True
+max_volumetric_flow: 2.0
+load_temperature: 300
+unload_temperature: 300
+print_temperature: 280
+pc_alias: PHA

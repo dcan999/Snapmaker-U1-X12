@@ -1,0 +1,703 @@
+"""Managed touchscreen API for U1-X12 CAN dock commissioning."""
+import json
+import socket
+
+from case_led import ObjectPairs
+from can_dock_motion import Dock, DockError, valid_id
+from stock_mode import StockModeAPI
+from dpm_power import DpmPowerAPI
+
+PATH = '/api/u1x12/can-dock'
+
+
+from dock2_swap import Dock2SwapAPI
+
+
+# X12 recovery v0.1.4 begins
+RECOVERY_JS = @@recovery@@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import threading, time, math, os, tempfile
+from pathlib import Path
+import can_dock_motion as can
+import x12_setup as setup
+
+ROUTE = '/api/u1x12/recovery-up'
+SIDES = ('left', 'right')
+
+
+def ensure(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def validate_recovery(body):
+    ensure(set(body)=={'preflight'} and body['preflight'] is True,'Reopen Recover Docks.')
+
+
+def check_machine(d):
+    d.check()
+    can.require_idle()
+    n = d.swap_test.native(timeout=.65)
+    ensure(n['dock_z_guard']=='z7.1' and n['armed'] is False and n['manual_state']=='idle'
+           and n['stock'] is None and (n['ready'] is True or n['home_xy_needed'] is True),
+           n.get('reason') or 'Check stock tools and guard.')
+    status=setup.query('toolhead=homed_axes,position&u1x12_dock_motion=busy,armed')
+    t=status['toolhead']
+    ensure('z' not in t['homed_axes'],'Z already homed. Use normal dock controls.')
+    for i,axis in enumerate('xy'):
+        if axis in t['homed_axes']:
+            ensure(0 <= t['position'][i] <= 3,'Carriage outside front-left recovery zone.')
+    m=status['u1x12_dock_motion']
+    ensure(m['busy'] is False and m['armed'] is False,'Other dock operation active.')
+    d.check()
+
+
+def recover_pair(d, job, log, plan=None):
+    bank=job['dock']
+    inspect=plan is None or plan['stalled']
+    with d.lock:
+        d.pending.update(dock=bank,stage='Checking seats and carriage')
+    sw=d.swap_test
+    ensure(not (sw.job or {}).get('needs_release'),'Resolve outstanding tool operation.')
+    check_machine(d)
+    setup.cold()
+    setup.expect(sw,None,None)
+    samples=setup.window(sw,pins=setup.PINS)
+    ensure(set(samples)==setup.PINS and len(samples)==8,'Need eight wired seats.')
+    setup.seated(samples)
+    check_machine(d)
+    with can.bus_session(d.bench) as (iface,bus):
+        def step(title,action,**kw):
+            ensure(action in ('probe','seek','clear_stall') and action not in can.DESCENTS,
+                   'Invalid recovery action')
+            ensure(not inspect or action in ('probe','clear_stall'),'No travel permitted in inspection.')
+            cmd=dict(job,side='both',down_cw='left',action=action,
+                     speed=can.HOME_SPEED,accel=can.HOME_ACCEL,**kw)
+            ensure(plan is not None or action=='probe','Preflight only')
+            log['stage']=title
+            with d.lock:
+                d.pending['stage']=title
+            d.check()
+            can.require_idle()
+            d.check()
+            result={}
+            try:
+                d.operate(iface,bus,cmd,result,check_ready=lambda: check_machine(d))
+            finally:
+                log[action]={k:v for k,v in result.items() if k in ('outcome','parked','settings_restored','final','travel_mm','stall_positions','max_delta_mm')}
+                log['drives']={side:dict(v) for side,v in d.readings[bank].items()}
+            d.check()
+            return result
+
+        step('Checking brakes and drive settings','probe')
+        drives=[]
+        ppm=can.HOME_PULSES_PER_REV/can.MM_PER_REV
+        for side,node in zip(SIDES,can.NODES[bank],strict=True):
+            drive=d.paired.Drive(d.setup,d.bench,bus,node)
+            drive.side=side
+            r=d.readings[bank][side]
+            ensure(not r['restore_pending'],f'{side} drive settings require restoration. Check drives.')
+            log.setdefault('initial',{})[side]=dict(r)
+            ensure(math.isclose(r['ppm'],ppm),f"{side} scale {r['ppm']:.2f} pulses/mm. Check 1/64.")
+            ppr=drive.parameter(0x3D,4)
+            ensure(ppr==can.HOME_PULSES_PER_REV,f'{side} scale {ppr} pulses/rev. Check 1/64.')
+            drives.append(drive)
+        pair=log['initial']
+        flags=[pair[side]['flags'] for side in SIDES]
+        stalled=flags==[0xC9,0xC9]
+        ensure(stalled or not any(f & d.bench.STATUS_FAULTS for f in flags),
+               'Drive fault L 0x%02X / R 0x%02X. Inspect both drives.' % tuple(flags))
+        if plan is None:
+            return dict(stalled=stalled,pair=pair)
+        for side in SIDES:
+            for key in ('serial','node','position','flags','ppm'):
+                ensure(pair[side][key]==plan['pair'][side][key],
+                       f'{side} drive {key} changed. Recheck dock.')
+        setup.cold()
+        check_machine(d)
+        with d.lock:
+            ensure(d.recovery.get('seen') and d.recovery.get('accepted'),'Confirmation missing.')
+            d.forget_reference(bank)
+        if inspect:
+            seek={'final':{side:pair[side]['position'] for side in SIDES}}
+        else:
+            seek=step('Seeking upper stops','seek',travel=100.,
+                      stall_pulses=can.HOME_ERROR_PULSES,seek_current=can.HOME_CURRENT_TENTHS)
+            ensure(seek['parked'] is True and seek['outcome']=='Both stalls confirmed'
+                   and seek.get('settings_restored',True) is True and set(seek['stall_positions'])==set(SIDES),
+                   'Both stops and brakes were not confirmed. Inspect drives.')
+            distances=[-seek['travel_mm'][s] for s in SIDES]
+            ensure(all(0<=x<=100.0 for x in distances)
+                   and abs(distances[0]-distances[1])<=1,'Unexpected travel. Inspect stops and alignment.')
+            # Zero travel is possible at the stops. Never infer a park coordinate.
+            ensure(all(abs(seek['final'][side]-seek['stall_positions'][side])<=can.HOME_PULSES_PER_REV/200
+                       for side,drive in zip(SIDES,drives)), 'Position shifted after stop.')
+        check_machine(d)
+        for drive in drives:
+            can.profile(drive,drive.side=='left',False,True)
+            ensure(not inspect or drive.flags==0xC9,'Status changed. No reset sent.')
+            ensure(abs(drive.before-seek['final'][drive.side])<=drive.tolerance and
+                   (drive.flags & (can.LOCKDOWN if drive.flags & can.STALL else can.OTHER_FAULTS))==0 and
+                   not d.settings_need_restore(drive),'Drive changed during inspection.')
+        clear=step('Checking stopped pair','clear_stall')
+        ensure(clear['parked'] is True and clear['outcome']=='Stall flags clear','Inspect stall flags.')
+        for drive in drives:
+            can.profile(drive,drive.side=='left',False,False)
+            ensure(math.isclose(drive.ppm,ppm) and not d.settings_need_restore(drive)
+                   and abs(drive.before-seek['final'][drive.side])<=drive.tolerance,
+                   'Encoder moved or settings unverified.')
+        d.check()
+        return 'brakes checked' if inspect else '%.2f / %.2f mm up' % tuple(distances)
+
+
+def run_recovery(d,job):
+    log={'time':time.time(),'checks':{},'actions':{}}
+    phase='failed'
+    message='Inspect both docks.'
+    bank=2
+    try:
+        plans={}
+        for bank in (2,3):
+            plans[bank]=recover_pair(d,dict(job,dock=bank),log['checks'].setdefault(bank,{}))
+        with d.lock:
+            d.pending['stage']='Confirm clearance'
+            d.recovery.update(review=True,stalled=[k for k,v in plans.items() if v['stalled']])
+        until=time.monotonic()+60
+        while True:
+            d.check()
+            ensure(time.monotonic()<until,'Confirmation expired. No motion.')
+            with d.lock:
+                if d.recovery.get('accepted'):
+                    break
+            time.sleep(.08)
+        summary=[]
+        for bank in (2,3):
+            d.check()
+            result=recover_pair(d,dict(job,dock=bank),log['actions'].setdefault(bank,{}),plans[bank])
+            summary.append(f'D{bank} {result}')
+        message=' · '.join(summary)+'. Check both docks are level at the top and clear of the carriage. UP PARK is still unreferenced.'
+        phase='stopped'
+    except Exception as exc:
+        message=f'Dock {bank} · '+str(exc)[:185]
+    finally:
+        with d.lock:
+            d.recovery.update(phase=phase,stage=message,review=False)
+            d.pending=None
+            d.motion_lock.release()
+
+        try:
+            root=Path(__file__).parent/'kiosk-results'
+            with tempfile.NamedTemporaryFile(mode='w',dir=root,delete=False) as f:
+                json.dump(dict(log,phase=phase,message=message),f,indent=2)
+            os.replace(f.name,root/'x12-recovery-last.json')
+        except Exception:
+            pass
+
+
+def handle_recovery(d,client,body):
+    with d.lock:
+        r=getattr(d,'recovery',{})
+        if set(body)=={'visual'} and body['visual'] is True:
+            ensure(r.get('client')==client and r.get('phase')=='active' and r.get('review') is True,'Inspection expired.')
+            d.check()
+            r.update(accepted=True,review=False,stage='Rechecking both sides')
+            return dict(r)
+        if body in ({'stop':True},{'poll':True}):
+            ensure(r.get('client')==client,'Session unavailable. Inspect dock.')
+            if r['phase']=='active':
+                if 'stop' in body:
+                    d.abort_message='Stop requested. Inspect dock.'
+                    d.abort.set()
+                elif not d.abort.is_set() and time.monotonic()<=d.lease:
+                    r['seen']=True
+                    d.lease=time.monotonic()+can.PHONE_HOME_S
+                r['stage']='D%d · %s' % (d.pending['dock'],d.pending['stage'])
+            return dict(r)
+        validate_recovery(body)
+        ensure(d.enabled and not d.pending and client not in d.history,'Busy or duplicate request.')
+        job=dict(id=client,client=client,dock=2)
+        ensure(d.motion_lock.acquire(False),'Another operation owns motion.')
+        try:
+            d.abort.clear()
+            d.abort_message=''
+            d.lease=time.monotonic()+can.PHONE_HOME_S
+            d.pending=dict(job,side='both',action='recovery_up',stage='Checking sensors')
+            d.recovery=dict(client=client,phase='active',stage='Checking sensors')
+            d.history[client]=dict(d.pending)
+            threading.Thread(target=run_recovery,args=(d,job),name='recovery-up').start()
+        except Exception:
+            d.pending=None
+            d.recovery={}
+            d.motion_lock.release()
+            raise
+        return dict(d.recovery)
+
+
+class RecoveryAPI:
+    def do_GET(self):
+        if self.path!='/x12-setup.js':
+            return super().do_GET()
+        if not self.control or not self.control.managed or self.headers.get_all('Host')!=[f'127.0.0.1:{self.server.server_port}']:
+            return self.send_error(403)
+        data=Path(__file__).with_name('x12-setup.js').read_bytes()+b'\n;'+RECOVERY_JS.encode()
+        self.send_response(200)
+        self.send_header('Content-Type','text/javascript; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if self.path!=ROUTE:
+            return super().do_POST()
+        clients=self.headers.get_all('X-U1X8-Client') or []
+        if (not self.dock_authorized() or len(clients)!=1 or not valid_id(clients[0])
+                or self.headers.get_all('Origin')!=[f'http://127.0.0.1:{self.server.server_port}']):
+            return self.json_reply(403,{'error':'Use the managed screen.'})
+        try:
+            self.connection.settimeout(2)
+            lengths=self.headers.get_all('Content-Length') or []
+            ensure(len(lengths)==1 and 1<=int(lengths[0])<=256 and not self.headers.get_all('Transfer-Encoding')
+                   and self.headers.get_content_type()=='application/json','Invalid request.')
+            raw=self.rfile.read(int(lengths[0]))
+            pairs=json.loads(raw,object_pairs_hook=ObjectPairs)
+            ensure(len(raw)==int(lengths[0]) and isinstance(pairs,ObjectPairs)
+                   and len(pairs)==len(dict(pairs)),'Invalid request body.')
+            result=handle_recovery(self.can_dock,clients[0],dict(pairs))
+        except Exception as exc:
+            return self.json_reply(409,{'error':str(exc)[:150]})
+        return self.json_reply(200,result)
+
+import base64,zlib
+PANEL_JS={k:v.encode() for k,v in json.loads(zlib.decompress(base64.b64decode(@@panel@@))).items()}
+PANEL_JS['/u1x12-filament-service.js']=@@filament@@.encode()
+# UI 0.2.8. Leave the worker's pinned modules untouched.
+# AUX filament service 0.2.11. Isolated from the print worker.
+import dock2_swap as _swap
+from dock2_swap import tool_dock, save_json, uuid4, FIRST_TOOL, number
+import copy
+from filament_store import Filaments as _Materials
+_HISTORY = 'aux-load-v1.json'
+
+def _read_aux():
+    live=setup.query('u1dd_optional&x12_pa1_probe&configfile=settings')
+    opt=live['u1dd_optional']
+    rec=setup.read('usb.json')
+    inv=rec['inventory']
+    slots=inv['slots']
+    setup.need(rec.get('verified') is True and opt['prepared'] and not opt['missing_tools']
+               and sorted(opt['present_tools'])==list(range(4,12))
+               and slots==opt['tool_usb_slots'] and {int(k):v for k,v in slots.items()}==_swap.OFFSET_AUX_MAP,
+               'Check AUX inventory and saved USB map.')
+    ids={}
+    for t in setup.TOOLS:
+        key=str(t-1)
+        path=opt['serials'][key]
+        port=inv['ports'][str(slots[key])]
+        ident=setup.read_id(path)
+        setup.need(ident and path==port['path']==live['configfile']['settings']['mcu aux%d'%(t-5)]['serial']
+                   and ident==port['serial'] and (not rec.get('identities') or rec['identities'][str(t)]==ident),
+                   'Verify physical identity of T%d.'%t)
+        ids[t]=ident
+    setup.need(len(set(ids.values()))==8,'Duplicate toolhead identity.')
+    store=_Materials()
+    materials={**store.auxiliary(4)['tools'],**store.auxiliary(8)['tools']}
+    history=setup.read(_HISTORY)
+    if (setup.ROOT/_HISTORY).exists():
+        setup.need(history.get('schema')==1 and isinstance(history['heads'],dict),'Check filament history.')
+    rows={}
+    for t,ident in ids.items():
+        sample=live.get('x12_pa1_probe',{}).get('aux%d'%(t-5),{})
+        sense=sample.get('in_range')
+        adc=sample.get('adc')
+        age=sample.get('age_ms')
+        if not (type(sense)==bool and type(age)==int and 0<=age<350 and type(adc) in (int,float)
+                and 0<adc<1 and sense==(adc<1504/6204)):
+            sense=None
+        entry=history.get('heads',{}).get(ident,{})
+        state=entry.get('state','unknown')
+        material=materials.get(str(t-1),{}).get('material','NONE')
+        reason=''
+        if sense is None:reason='Sensor changing or offline'
+        elif state not in ('loaded','unloaded'):reason='Check load history'
+        elif state=='loaded' and not sense:reason='Unexpected filament loss'
+        elif not sense:reason='Insert filament to gears'
+        elif material not in _swap.AUX_SERVICE_MATERIALS:reason='Set material in Toolheads'
+        elif state=='loaded' and entry.get('material')!=material:reason='Restore loaded material'
+        rows[t]=dict(identity=ident,sense=sense,state=state,material=material,reason=reason,
+                     load=not reason and state=='unloaded',unload=not reason and state=='loaded',
+                     reprime=not reason and state=='loaded' and material not in ('TPU','OTHER'))
+    return rows
+
+def _store_aux(entries):
+    data=setup.read(_HISTORY) or {'schema':1,'heads':{}}
+    for t,row,state in entries:
+        data['heads'][row['identity']]=dict(state=state,material=row['material'],tool=t,updated=int(time.time()))
+    setup.write(_HISTORY,data)
+    fd=os.open(str(setup.ROOT),os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def _seat_map():
+    rec=setup.read('usb.json')
+    sensors=setup.valid_results(rec['inventory'])
+    setup.need(set(sensors)==set(map(str,setup.TOOLS)) and {s['pin'] for s in sensors.values()}==setup.PINS,
+               'Complete both dock sensor maps.')
+    for t in setup.TOOLS:
+        r=sensors[str(t)]
+        setup.need(r['pin'].startswith(setup.BANK[tool_dock(t)]+':') and r['cycles']==2
+                   and r['seated']['high']<r['empty']['low'],'Invalid seat map for T%d'%t)
+    return sensors
+
+class _AuxSwap(_swap.Dock2Swap):
+    def _verify_transfer(self,expected,hold=None):
+        sensors=_seat_map()
+        setup.expect(self,hold,expected)
+        window=setup.window(self,hold)
+        for t in setup.TOOLS:
+            row=sensors[str(t)]
+            pin=row['pin']
+            samples=window[pin]
+            band=row['empty' if t==expected else 'seated']
+            setup.need(all(band['low']<=v<=band['high'] for v in samples),'Seat disagrees at T%d. Inspect.'%t)
+            if t==expected:
+                setup.need(min(samples)*3.3>=1.20 and max(samples)*3.3<=2.05,'Check empty seat T%d'%t)
+            else:setup.seated({pin:samples})
+        self.dock.check()
+        if hold:hold.verify()
+
+    def _verify_filament(self,tool,original,required=True):
+        row=_read_aux()[tool]
+        setup.need(row['identity']==original['identity'] and row['material']==original['material'],
+                   'Tool or material changed. Inspect T%d.'%tool)
+        setup.need(row['sense'] is not None and (not required or row['sense'] is True),
+                   'Check filament at T%d.'%tool)
+        self.dock.check()
+
+    def _transfer_observer(self,when,path,tool,hold):
+        if path in ('PICK','PLACE'):
+            mounted=(path=='PICK')==(when=='after')
+            self._verify_transfer(tool if mounted else None,hold)
+
+    def filament_start(self,value,client):
+        value=dict(value)
+        if value.pop('service_ui',None)!='0211':
+            raise DockError('Refresh the X12 screen before starting.',400)
+        return super().filament_start(value,client)
+    def run_filament(self, settings, calibrated, geometry):
+        token = uuid4().hex
+        done = threading.Event()
+        heartbeat = None
+        armed = False
+        mode, tool = settings['mode'], settings['tool']
+        bank = tool_dock(tool)
+        try:
+            self.filament_idle_gate()
+            self.check_filament_setup(tool)
+            self.verify_calibration_docks(settings)
+            row=_read_aux()[tool]
+            setup.need(row[mode] and row['material']==settings['material'],
+                       'T%d · '%tool+(row['reason'] or 'Check load state or material.'))
+            self.progress('Checking dock seats and carriage. Keep clear until parked.')
+            self._verify_transfer(None)
+            settings=dict(settings,observe=self._transfer_observer)
+            self._verify_filament(tool,row)
+            self.filament_idle_gate()
+            self.check_filament_setup(tool)
+            self.verify_calibration_docks(settings)
+            heartbeat = self.start_calibration_heartbeat(token, done)
+            armed = True
+            points = {f'D{rack}_{key}': geometry[rack][field] for rack in FIRST_TOOL
+                      for key, field in (('CLEAR', 'clear_y'), ('SEAT', 'seat_y'))}
+            self.progress('Preparing XYZ and the verified bed clearance.')
+            temp = settings['temperature'] if settings['temperature'] is not None else 'AUTO'
+            self.command('ARM', moving=True, TOKEN=token, CLEAR=1, DOCKS=3, WIPE=1,
+                         SERVICE=mode.upper(), TOOL=tool, MATERIAL=settings['material'], TEMP=temp, **points)
+            status = self.native()
+            target = status.get('filament_target')
+            if not number(target) or not 170 <= target <= 300.:
+                raise DockError('The selected head did not report a valid factory service temperature.')
+            with self.dock.lock:
+                self.job['target'] = target
+            if status['stock'] is not None:
+                self.stock('PARK', status['stock'], token, settings)
+            self.change('PICK', tool, token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            self.command('FILAMENT_PRESENT', moving=True, TOKEN=token, TOOL=tool)
+            self._verify_transfer(tool)
+            self._verify_filament(tool,row)
+            self.verify_calibration_docks(settings)
+            self.progress(f'Heating T{tool} to {target:g} °C.')
+            self.command('FILAMENT_HEAT', TOKEN=token, TOOL=tool)
+            self._verify_transfer(tool)
+            self._verify_filament(tool,row)
+            _store_aux([(tool,row,'unknown')])
+            self.dock.check()
+            if mode == 'reprime':
+                self.progress(f'T{tool} re-priming 25 mm and retracting 10 mm.')
+                self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='REPRIME')
+            elif mode == 'load':
+                self.progress('Feeding T%d. Watch for flow and stay clear.'%tool)
+                self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='FEED')
+                self._verify_filament(tool,row)
+                self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='FLUSH')
+            else:
+                self.progress(f'T{tool} running the factory unload and tip-forming sequence over the bed.')
+                self.command('FILAMENT_FEED', moving=True, TOKEN=token, TOOL=tool, STEP='UNLOAD')
+            self._verify_filament(tool,row,mode!='unload')
+            self._verify_transfer(tool)
+            self.verify_calibration_docks(settings)
+            self.progress(f'T{tool} moving to the hot wipe. Keep the travel area clear.')
+            self.command('FILAMENT_STAGE_WIPE', moving=True, TOKEN=token, TOOL=tool,
+                         X=f'{calibrated[tool]:.4f}')
+            self.visit(bank, (('WIPE', tool), ('PLACE', tool)), token, settings, calibrated)
+            self.verify_calibration_docks(settings)
+            self._verify_transfer(None)
+            self.command('FILAMENT_FINISH', TOKEN=token)
+            self.command('END', TOKEN=token)
+            if self.native().get('armed') is not False:
+                raise DockError('The filament motion interlock did not release.')
+            armed = False
+            self._verify_filament(tool,row,mode!='unload')
+            _store_aux([(tool,row,'unloaded' if mode=='unload' else 'loaded')])
+            outcome = 'Re-primed' if mode == 'reprime' else 'Loaded' if mode == 'load' else 'Unloaded'
+            self.progress(f'T{tool} {outcome.lower()} and parked. '+('Remove filament after the entire queue stops.' if mode=='unload' else 'Check purge flow.'))
+            with self.dock.lock:
+                self.job['phase'] = 'complete'
+        except Exception as exc:
+            if armed:
+                self.abort_calibration(token)
+            with self.dock.lock:
+                self.job.update(phase='failed', stage=str(exc), needs_release=armed)
+        finally:
+            done.set()
+            if heartbeat is not None:
+                heartbeat.join(timeout=2.)
+            with self.dock.lock:
+                self.confirmation = None
+                self.job.update(confirmation=None, confirmation_kind=None, heating={})
+                result = copy.deepcopy(self.job)
+            try:
+                save_json(self.report.with_name('u1x12-filament-service-last.json'), result)
+            except OSError:
+                pass
+            finally:
+                with self.dock.lock:
+                    self.dock.pending = None
+                    self.dock.motion_lock.release()
+
+
+
+class Dock(can.Dock):
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.swap_test=_AuxSwap(self)
+
+    def _already_parked(self, command):
+        bank=command['dock']
+        self.check()
+        can.require_idle()
+        if self.swap_test.native(timeout=.65).get('manual_state')!='idle':
+            raise DockError('Finish or recover the AUX Toolheads session before using dock controls.')
+        with self.lock:
+            refs=copy.deepcopy(self.refs[bank])
+            last=dict(self.last_position)
+        if any(refs.get(side,{}).get('down') is None or refs.get(side,{}).get('up') is None
+               for side in ('left','right')):
+            raise DockError('Check dock references before moving.')
+        with can.bus_session(self.bench) as (_,bus):
+            self.check()
+            drives,pos=can.read_parked_pair(self,bus,bank,refs)
+            self.check()
+            for d in drives:
+                if self.settings_need_restore(d) or abs(last.get(d.node,d.before)-d.before)>d.tolerance:
+                    raise DockError('Dock position or settings changed. Check drives.')
+            targets=can.targets_for(drives,command,refs)
+            if not all(abs(pos[d.node]-targets[d.node])<=d.tolerance for d in drives):
+                return None
+            skew=can.check_dock_endpoint(bank,drives,pos,targets)
+            self.check()
+            with self.lock:
+                for d in drives:
+                    self.last_position[d.node]=d.before
+                    self.readings[bank][d.side]=dict(node=d.node,serial=can.SERIALS[d.node],position=d.before,
+                        ppm=d.ppm,native_qe=d.prior_qe,flags=d.flags,restore_pending=False)
+            return dict(parked=True,endpoint_skew_mm=skew,no_motion=True,
+                        outcome='Already raised' if command['action']=='go_up' else 'Already lowered')
+
+    def run(self,command):
+        # Only the manual left-CW paired controls use this check. The worker uses can.Dock.
+        if (command['action'] not in ('go_up','go_down') or command.get('side')!='both'
+                or command.get('down_cw')!='left'):
+            return super().run(command)
+        result={k:command[k] for k in ('dock','action','side','id')}
+        try:
+            parked=self._already_parked(command)
+        except Exception as exc:
+            result['error']=str(exc)
+        else:
+            if parked is None:
+                return super().run(command)
+            result.update(parked)
+        try:
+            self.report_path.write_text(json.dumps(result,indent=2)+'\n')
+        except OSError:
+            pass
+        finally:
+            with self.lock:
+                self.last_jobs[command['dock']]['dock']=result
+                self.pending=None
+                self.motion_lock.release()
+
+
+class PanelAPI:
+    def json_reply(self, code, value, *args, **kwargs):
+        if code==200 and isinstance(value,dict) and self.path==setup.API and 'batch_active' in value:
+            sw=self.can_dock.swap_test
+            with sw.dock.lock:
+                j=sw.job or {}
+                if j.get('id')==value.get('id'):
+                    value=dict(value,placed=[v['tool'] for v in j.get('observations',[]) if v['path']=='PLACE'])
+        return super().json_reply(code,value,*args,**kwargs)
+
+    def do_GET(self):
+        if self.path=='/api/u1x12/pa1':
+            if not self.swap_client():return self.send_error(403)
+            try:
+                rows=_read_aux()
+                _seat_map()
+                return self.json_reply(200,{str(t):{k:v for k,v in r.items() if k!='identity'} for t,r in rows.items()})
+            except Exception as e:return self.json_reply(409,{'error':str(e)[:120]})
+        if self.path in PANEL_JS and self.control and self.control.managed:
+            if self.headers.get_all('Host')!=[f'127.0.0.1:{self.server.server_port}']:
+                return self.send_error(403)
+            data=PANEL_JS[self.path]
+            self.send_response(200)
+            self.send_header('Content-Type','text/javascript; charset=utf-8')
+            self.send_header('Content-Length',str(len(data)))
+            self.send_header('Cache-Control','no-store')
+            self.end_headers()
+            return self.wfile.write(data)
+        if self.path!='/api/u1x12/panel':
+            return super().do_GET()
+        if not self.swap_client():return self.send_error(403)
+        try:
+            import dock2_swap as swap
+            sw=self.can_dock.swap_test
+            geo=sw.dock_settings()
+            rec=setup.read('usb.json')
+            if (rec.get('inventory') or {}).get('geometry')!={str(k):v for k,v in geo.items()}:rec={}
+            report=swap.read_calibration(sw.offset_result_path('all')) or {}
+            result={'sensors':rec.get('sensors',{}) if rec.get('verified') else {},
+                    'slots':(rec.get('inventory') or {}).get('slots',{}),'xyz':None}
+            if report.get('mode')=='all' and report.get('outcome')=='passed':
+                tools=(report.get('calibration') or {}).get('tools') or {}
+                rows={f'T{i}':tools.get(f'T{i}',{}).get('xyz_offset_mm') for i in range(1,13)}
+                result['xyz']=dict(date=report.get('created_utc'),tools={},
+                    match=report.get('dock_geometry')=={str(k):v for k,v in geo.items()})
+                if all(isinstance(v,list) and len(v)==3 and all(swap.number(x) for x in v) for v in rows.values()):
+                    result['xyz']['tools']=rows
+            return self.json_reply(200,result)
+        except Exception as e:return self.json_reply(409,{'error':str(e)[:150]})
+
+    def do_POST(self):
+        if self.path!='/api/u1x12/panel':
+            return super().do_POST()
+        if not self.swap_client() or self.headers.get_all('Origin')!=[f'http://127.0.0.1:{self.server.server_port}']:
+            return self.send_error(403)
+        try:
+            self.connection.settimeout(2)
+            lengths=self.headers.get_all('Content-Length') or []
+            ensure(len(lengths)==1 and 1<=int(lengths[0])<=256 and not self.headers.get_all('Transfer-Encoding')
+                   and self.headers.get_content_type()=='application/json','Invalid request')
+            raw=self.rfile.read(int(lengths[0]))
+            pairs=json.loads(raw,object_pairs_hook=ObjectPairs)
+            ensure(len(raw)==int(lengths[0]) and isinstance(pairs,ObjectPairs)
+                   and len(pairs)==len(dict(pairs)),'Invalid request body')
+            value=dict(pairs)
+            sw=self.can_dock.swap_test
+            with setup.idle(sw):
+                result=self.capture(sw,value)
+            return self.json_reply(200,result)
+        except Exception as e:return self.json_reply(409,{'error':str(e)[:170]})
+
+    @staticmethod
+    def capture(sw,value):
+        import dock2_swap as swap
+        bank=value.get('bank')
+        ensure(set(value)=={'bank','action'} and type(bank)==int and bank in (2,3)
+               and value['action'] in ('check','capture'),'Invalid alignment action')
+        setup.empty_aux_guard()
+        d=sw.dock
+        ensure(all(sw.taught(n) for n in (2,3)),'Home and level both docks first.')
+        with can.bus_session(d.bench) as (_,bus):
+            for n in (2,3):
+                refs=d.refs[n]
+                drives,positions=can.read_parked_pair(d,bus,n,refs)
+                ensure(not any(d.settings_need_restore(m) for m in drives),'Inspect drive settings')
+                endpoint='down' if bank==n else 'up'
+                can.check_dock_endpoint(n,drives,positions,{m.node:refs[m.side][endpoint] for m in drives})
+        native=sw.native()
+        ensure(native.get('ready') and native.get('dock_z_guard')=='z7.1' and native.get('armed') is False
+               and native.get('manual_state')=='idle' and native.get('stock') is None,'Home XYZ and park all tools first.')
+        t=setup.query('toolhead=position,homed_axes&stepper_enable=steppers')
+        ensure(set('xyz')<=set(t['toolhead']['homed_axes']) and t['toolhead']['position'][2]>=7
+               and all(t['stepper_enable']['steppers']['stepper_'+axis] for axis in 'xyz'),'XYZ must hold position with Z at least 7 mm')
+        if value['action']=='check':return {'ok':True}
+        geo=sw.dock_settings()
+        x,y=[round(v,3) for v in native['xy'][:2]]
+        ensure(all(lo<=v<=hi for lo,v,hi in zip(native['xy_min'][:2],(x,y),native['xy_max'][:2]))
+              and swap.valid_anchor(x) and x+max(swap.STOCK_SPACING.values())<=native['xy_max'][0],
+              'Outside pickup range')
+        ensure(swap.number(geo[bank]['clear_y']) and geo[bank]['clear_y']<y,'Check clearance Y in Dock Geometry')
+        geo[bank].update(first_x=x,seat_y=y)
+        setup.empty_aux_guard()
+        with d.lock:
+            swap.save_json(sw.calibration,geo)
+        return {'ok':True}
+
+class DockAPI(PanelAPI,RecoveryAPI, Dock2SwapAPI, DpmPowerAPI, StockModeAPI):
+    def __init__(self, *args, dock_motion=None, **kwargs):
+        self.can_dock = dock_motion
+        self.stock_mode_motion = getattr(dock_motion, 'motion_lock', None)
+        super().__init__(*args, **kwargs)
+
+    def dock_authorized(self):
+        host = '127.0.0.1:' + str(self.server.server_port)
+        return (self.headers.get_all('Host') == [host]
+                and self.headers.get_all('X-U1X8-Action') == ['can-dock']
+                and self.can_dock is not None
+                and self.control is not None
+                and self.control.managed)
+
+    def do_GET(self):
+        if self.path != PATH:
+            return super().do_GET()
+        clients = self.headers.get_all('X-U1X8-Client') or []
+        if not self.dock_authorized() or len(clients) != 1 or not valid_id(clients[0]):
+            return self.json_reply(403, {'error': 'Open the managed touchscreen.'})
+        return self.json_reply(200, self.can_dock.read(clients[0]))
+
+    def do_POST(self):
+        if self.path != PATH:
+            return super().do_POST()
+        origin = 'http://127.0.0.1:' + str(self.server.server_port)
+        if not self.dock_authorized() or self.headers.get_all('Origin') != [origin]:
+            return self.json_reply(403, {'error': 'Same-origin touchscreen request required.'})
+        try:
+            lengths = self.headers.get_all('Content-Length') or []
+            length = int(lengths[0]) if len(lengths) == 1 else -1
+            if (self.headers.get('Transfer-Encoding') or self.headers.get_content_type() != 'application/json'
+                    or not 1 <= length <= 512):
+                raise ValueError('Invalid JSON request')
+            self.connection.settimeout(2)
+            raw = self.rfile.read(length)
+            pairs = json.loads(raw, object_pairs_hook=ObjectPairs)
+            if len(raw) != length or not isinstance(pairs, ObjectPairs) or len({k for k, _ in pairs}) != len(pairs):
+                raise ValueError('Duplicate or invalid JSON keys')
+            result = self.can_dock.start(dict(pairs))
+        except DockError as exc:
+            return self.json_reply(exc.status, {'error': str(exc)})
+        except (ValueError, OSError, TypeError, socket.timeout):
+            return self.json_reply(400, {'error': 'Expected one CAN dock action.'})
+        return self.json_reply(202, result)
