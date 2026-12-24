@@ -6,6 +6,13 @@ Designed and developed by Eric Nelson (Sidecar).
 > **Hardware preview · December 24, 2026**  
 > The X12 prototype runs on a physical U1. This preview includes the NEMA 23 assembly, parts lists and wiring diagrams. Firmware, installers and commissioning instructions are still in preparation. The stock U1 firmware alone cannot run the expansion.
 
+<p align="center">
+  <a href="docs/images/front.webp"><img src="docs/images/front.webp" width="36%" alt="U1-X12 with filament spools on both sides"></a>
+  <a href="docs/images/routing.webp"><img src="docs/images/routing.webp" width="36%" alt="Raised docks, cable chains and PTFE loops"></a>
+</p>
+
+[See the full build gallery and React touchscreen screenshots](docs/Gallery.md)
+
 ## Hardware files
 
 | File | What it covers |
@@ -44,6 +51,12 @@ Both configurations use a replacement upper bezel that mounts directly to the pr
 - Klipper extensions coordinate dock motion and tool changes. Automatic mapping matches the additional toolheads to their presence sensors.
 - A custom React interface on the U1 touchscreen provides tool controls, calibration and diagnostics. The original interface remains accessible.
 - An optional dual-channel power monitor tracks the toolheads and dock steppers separately.
+
+| All twelve toolheads | Hardware diagnostics |
+| :---: | :---: |
+| [![All twelve toolheads](docs/images/toolheads.webp)](docs/images/toolheads.webp) | [![Hardware diagnostics](docs/images/diagnostics.webp)](docs/images/diagnostics.webp) |
+
+[More touchscreen views](docs/Gallery.md#react-touchscreen) · [Control box and presence wiring](docs/Gallery.md#control-box-and-presence-wiring)
 
 ## Building one
 
